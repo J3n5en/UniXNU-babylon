@@ -17,6 +17,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -50,6 +51,10 @@ extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern "C" volatile uint32_t babylon_active_display;
+extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" void babylon_dsi_cmd_lock(void);
+extern "C" void babylon_dsi_cmd_unlock(void);
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -89,7 +94,21 @@ static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
-Window gGcc, gSe[2];
+Window gGcc, gSe[2], gDispCc, gDsi0, gDsi1;
+bool gOledDsiMode = false;
+constexpr uint32_t kOledBootLevel = 1200u;  // ~38 nits (~DBV 316 / 0x13c), comfortable eye-safe boot brightness
+constexpr uint32_t kOledDefaultDbv = 0x13cu;
+volatile uint32_t gOledLastDbv = kOledDefaultDbv;
+volatile uint32_t gOuterDarkened = 0u;
+volatile uint32_t gInnerDarkened = 0u;
+volatile uint32_t gZeroFromClamshell = 0u;
+uint32_t currentOledDbv() {
+    const uint32_t dbv = __atomic_load_n(&gOledLastDbv, __ATOMIC_ACQUIRE);
+    return (dbv >= 4u && dbv <= 4095u) ? dbv : kOledDefaultDbv;
+}
+Window gDsiDmaWin;
+uint8_t *gDsiDmaVa = nullptr;
+uint64_t gDsiDmaPa = 0;
 volatile uint32_t gIrqStatus[2];
 IOInterruptEventSource *volatile gInbox;
 // The newest brightness asked for: goal << 16 | fade milliseconds, with bit 63 set while the work loop has not taken it.
@@ -121,6 +140,144 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     if (memory) memory->release();
     w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
     return w.va != nullptr;
+}
+static uint32_t calcMilliNitsForLevel(uint32_t value) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (value == 0) return 0;
+    if (value <= kMinLevel) return kMinNits * 1000;
+    if (value >= kMaxLevel) return kMaxNits * 1000;
+    static const uint64_t kExpBitQ24[11] SHENG_BL_RO_CONST = {
+        16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
+        20375295, 24745026, 36496897, 79394785, 375719779
+    };
+    uint64_t acc = 1ULL << 24;
+    for (unsigned bit = 0; bit < 11; ++bit) {
+        if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
+    }
+    const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
+    return milli < kMinNits * 1000 ? kMinNits * 1000 : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
+#else
+    return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
+#endif
+}
+static uint32_t oledDbvForLevel(uint32_t level2047) {
+    if (level2047 == 0u) return 0u;
+    const uint32_t milli = calcMilliNitsForLevel(level2047);
+    uint32_t dbv = 4u + (uint32_t)(((uint64_t)milli * 4091ULL) / ((uint64_t)kMaxNits * 1000ULL));
+    if (dbv > 4095u) dbv = 4095u;
+    return dbv;
+}
+static bool sendOledDcs51To(volatile uint32_t *dsiVa, uint32_t dbv) {
+    if (!gDispCc.va || !dsiVa || !gDsiDmaVa || !gDsiDmaPa) return false;
+    // MSM DSI 6G v2.7 DMA packet: 4-byte header (WC=3, DT=0x39 DCS Long Write, LAST|LONG) + 3-byte payload + 1 pad.
+    const uint8_t pkt[8] = {
+        0x03u, 0x00u, 0x39u, (uint8_t)(SHENG_MSM_DSI_DMA_FLAG_LAST | SHENG_MSM_DSI_DMA_FLAG_LONG),
+        0x51u, (uint8_t)((dbv >> 8) & 0x0fu), (uint8_t)(dbv & 0xffu), 0x00u
+    };
+    const uint32_t st0Off = sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0) / 4;
+    const uint32_t dmaCtlOff = sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL) / 4;
+    const uint32_t intrOff = sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL) / 4;
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        bool done = false;
+        babylon_dsi_cmd_lock();
+        const uint32_t gdsc = gDispCc.va[SHENG_DISP_CC_MDSS_GDSC / 4];
+        const uint32_t ahb = gDispCc.va[SHENG_DISP_CC_AHB_CBCR / 4];
+        if (sheng_disp_mmio_clocks_ready(gdsc, ahb) &&
+            (dsiVa[sheng_dsi_reg_off(SHENG_DSI_XML_CTRL) / 4] & SHENG_DSI_CTRL_ENABLE)) {
+            memcpy(gDsiDmaVa, pkt, sizeof pkt);
+            __asm__ volatile("dc cvac, %0\ndsb sy" :: "r"(gDsiDmaVa) : "memory");
+            for (unsigned i = 0; i < 200 && (dsiVa[st0Off] & SHENG_DSI_STATUS0_DMA_BUSY); ++i) IODelay(10);
+            if (!(dsiVa[st0Off] & SHENG_DSI_STATUS0_DMA_BUSY)) {
+                dsiVa[dmaCtlOff] = (dsiVa[dmaCtlOff] & ~SHENG_DSI_CMD_DMA_BROADCAST_EN) | SHENG_DSI_CMD_DMA_FROM_FB | SHENG_DSI_CMD_DMA_LOW_POWER;
+                dsiVa[intrOff] = sheng_dsi_intr_clear_word(dsiVa[intrOff], SHENG_DSI_IRQ_CMD_DMA_DONE);
+                dsiVa[sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE) / 4] = static_cast<uint32_t>(gDsiDmaPa);
+                dsiVa[sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN) / 4] = sizeof pkt;
+                __asm__ volatile("dsb sy" ::: "memory");
+                dsiVa[sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA) / 4] = 1u;
+                __asm__ volatile("dsb sy" ::: "memory");
+                for (unsigned i = 0; i < 500 && !done; ++i) {
+                    const uint32_t intr = dsiVa[intrOff];
+                    if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                        dsiVa[intrOff] = sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE);
+                        done = true;
+                    } else IODelay(20);
+                }
+            }
+        }
+        babylon_dsi_cmd_unlock();
+        if (done) return true;
+        if (attempt + 1u < 3u) IODelay(200);
+    }
+    return false;
+}
+// babylon OLED MIPI DCS 0x51 (12-bit linear DBV 0x004..0xFFF mapped from physical milli-nits) over DSI0/DSI1 CMD DMA (backlight=2).
+bool sendOledDcs51(uint32_t level2047) {
+    const uint32_t dbv = oledDbvForLevel(level2047);
+    if (dbv > 0u) __atomic_store_n(&gOledLastDbv, dbv, __ATOMIC_RELEASE);
+    const uint32_t dispMode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+    bool done = false;
+    bool touched = false;
+    uint32_t appliedDbv = dbv;
+    if (dispMode != 1u && gDsi0.va) {
+        const bool realDark = (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u) ||
+                              (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u) ||
+                              (__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u) ||
+                              (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        const bool allowInnerZero = realDark || (__atomic_load_n(&gZeroFromClamshell, __ATOMIC_ACQUIRE) == 0u);
+        if (dbv > 0u) {
+            touched = true;
+            const bool innerOk = sendOledDcs51To(gDsi0.va, dbv);
+            __atomic_store_n(&gInnerDarkened, innerOk ? 0u : 1u, __ATOMIC_RELEASE);
+            done = done || innerOk;
+        } else if (allowInnerZero) {
+            touched = true;
+            const bool innerOk = sendOledDcs51To(gDsi0.va, 0u);
+            __atomic_store_n(&gInnerDarkened, 1u, __ATOMIC_RELEASE);
+            done = done || innerOk;
+        } else {
+            // Unfolding from Clamshell: CoreBrightness may still hold stale level=0; restore inner OLED DBV instead of blacking out.
+            touched = true;
+            const uint32_t restoreDbv = currentOledDbv();
+            const bool innerOk = sendOledDcs51To(gDsi0.va, restoreDbv);
+            __atomic_store_n(&gInnerDarkened, innerOk ? 0u : 1u, __ATOMIC_RELEASE);
+            if (innerOk) appliedDbv = restoreDbv;
+            done = done || innerOk;
+        }
+    }
+    if (dispMode >= 1u && gDsi1.va) {
+        // Never let Clamshell's inner-display blank/level=0 dim an active outer OLED; allow 0 only on real sleep or all-displays-off.
+        const bool allowOuterZero = (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u) ||
+                                    (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        if (dbv > 0u) {
+            touched = true;
+            const bool outerOk = sendOledDcs51To(gDsi1.va, dbv);
+            if (outerOk) __atomic_store_n(&gOuterDarkened, 0u, __ATOMIC_RELEASE);
+            done = done || outerOk;
+        } else if (allowOuterZero) {
+            touched = true;
+            const bool outerOk = sendOledDcs51To(gDsi1.va, 0u);
+            if (outerOk) __atomic_store_n(&gOuterDarkened, 1u, __ATOMIC_RELEASE);
+            done = done || outerOk;
+        } else if (__atomic_load_n(&gOuterDarkened, __ATOMIC_ACQUIRE) != 0u) {
+            // Waking while folded: CoreBrightness keeps built-in level=0 under Clamshell, so restore outer OLED DBV explicitly.
+            touched = true;
+            const uint32_t restoreDbv = currentOledDbv();
+            const bool outerOk = sendOledDcs51To(gDsi1.va, restoreDbv);
+            if (outerOk) {
+                __atomic_store_n(&gOuterDarkened, 0u, __ATOMIC_RELEASE);
+                appliedDbv = restoreDbv;
+            }
+            done = done || outerOk;
+        }
+    }
+    if (!touched) return true;
+    if (done) {
+        native_backlight_stats[2] = (int32_t)appliedDbv;
+        native_backlight_stats[15] = native_backlight_stats[15] + 1;
+    } else {
+        native_backlight_stats[5] = native_backlight_stats[5] + 1;
+    }
+    return done;
 }
 uint32_t rd(volatile uint32_t *base, uint32_t reg) {return base[reg / 4];}
 void wr(volatile uint32_t *base, uint32_t reg, uint32_t value) {base[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");}
@@ -341,8 +498,12 @@ class ShengBacklight : public IOService {
         if (!lid_backlight_wake_ready(counted, gWakeFrames, frames, ms)) {sender->setTimeoutMS(20); return;}
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
-        const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
-        if (displayOn) __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        const bool displayOn = (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0) ||
+                               (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u);
+        if (displayOn) {
+            __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        }
         IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
               displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
               counted ? "" : " (no frame count)");
@@ -400,6 +561,7 @@ class ShengBacklight : public IOService {
         target = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
                                                                 __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
                                                                 __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
+        if (gOledDsiMode) {sendOledDcs51(target); return;}
         kick(0); kick(1);
         armTick();
     }
@@ -425,6 +587,11 @@ class ShengBacklight : public IOService {
     static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
         if (!self) return kIOReturnBadArgument;
+        if (gOledDsiMode) {
+            native_backlight_stats[3] = (int32_t)kOledBootLevel;
+            self->publishFirst();
+            return kIOReturnSuccess;
+        }
         self->kick(0); self->kick(1);
         if (!self->published && self->engine[0].started && self->engine[1].started) self->publishFirst();
         self->armTick();
@@ -556,8 +723,9 @@ class ShengBacklight : public IOService {
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
-        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || sheng_power_read_mode() == SHENG_PM_LOW_POWER) setLevel(level);
+        // Always apply initial OLED DBV at boot to override UEFI's blinding ~100% panel brightness;
+        // also apply immediately when lid is closed or Low Power Mode is active.
+        if (gOledDsiMode || __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || sheng_power_read_mode() == SHENG_PM_LOW_POWER) setLevel(level);
     }
 public:
     bool startBacklight(const bool usable[2]) {
@@ -586,16 +754,18 @@ public:
         native_backlight_bl_en[3] = 0u;
         native_backlight_bl_en[4] = 0u;
         native_backlight_bl_en[5] = 0u;
-        for (unsigned i = 0; i < 2; ++i) {
-            const GeniIo io = {ioRead, ioWrite, (void *)gSe[i].va};
-            uint32_t config = 0;
-            engine[i].usable = usable[i] && geni_i2c_prepare(&engine[i].bus, &io, kAddress, &config) == 0;
-            native_backlight_stats[7 + i] = (int32_t)config;
-            engine[i].started = !engine[i].usable;
-            engine[i].written = -1;
-            if (!engine[i].usable) native_backlight_stats[3 + i] = -1;
+        if (!gOledDsiMode) {
+            for (unsigned i = 0; i < 2; ++i) {
+                const GeniIo io = {ioRead, ioWrite, (void *)gSe[i].va};
+                uint32_t config = 0;
+                engine[i].usable = usable[i] && geni_i2c_prepare(&engine[i].bus, &io, kAddress, &config) == 0;
+                native_backlight_stats[7 + i] = (int32_t)config;
+                engine[i].started = !engine[i].usable;
+                engine[i].written = -1;
+                if (!engine[i].usable) native_backlight_stats[3 + i] = -1;
+            }
+            if (!engine[0].usable && !engine[1].usable) return false;
         }
-        if (!engine[0].usable && !engine[1].usable) return false;
         gInbox = inbox;
         native_backlight_stats[0] = 2;
         loop->runAction(&ShengBacklight::begin, this);
@@ -605,23 +775,7 @@ public:
     // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
     // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
     static uint32_t milliNitsForLevel(uint32_t value) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (value == 0) return 0;
-        if (value <= kMinLevel) return kMinNits * 1000;
-        if (value >= kMaxLevel) return kMaxNits * 1000;
-        static const uint64_t kExpBitQ24[11] SHENG_BL_RO_CONST = {
-            16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
-            20375295, 24745026, 36496897, 79394785, 375719779
-        };
-        uint64_t acc = 1ULL << 24;
-        for (unsigned bit = 0; bit < 11; ++bit) {
-            if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
-        }
-        const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
-        return milli < kMinNits * 1000 ? kMinNits * 1000 : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
-#else
-        return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
-#endif
+        return calcMilliNitsForLevel(value);
     }
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
@@ -668,6 +822,8 @@ public:
         bump(1);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
+        const bool clamshellZero = (goal == 0u) && (__atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) == 1u);
+        __atomic_store_n(&gZeroFromClamshell, clamshellZero ? 1u : 0u, __ATOMIC_RELEASE);
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
         // gate; int-277 got 53 requests in the first 41 s and none after): a newer request replaces one not yet taken. The request timer, not
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.
@@ -716,13 +872,26 @@ extern "C" void sheng_backlight_lid(bool closed) {
 extern "C" void sheng_backlight_display(bool on) {
     if (!on) {
         __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         IOLog("sheng backlight: display off, panel dark\n");
         if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
         return;
     }
-    if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
+            const uint32_t dispMode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+            const bool needOuter = (dispMode >= 1u) && (__atomic_load_n(&gOuterDarkened, __ATOMIC_ACQUIRE) != 0u);
+            const bool needInner = (dispMode != 1u) && (__atomic_load_n(&gInnerDarkened, __ATOMIC_ACQUIRE) != 0u) &&
+                                   (__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) == 0u) &&
+                                   (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) == 0u);
+            if (needOuter || needInner) {
+                if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);
+            }
+        }
+        return;
+    }
     if (__atomic_exchange_n(&gDisplayOn, 1u, __ATOMIC_ACQ_REL) || !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
     bool counted = false;
     gWakeFrames = shownFrames(counted);
@@ -734,9 +903,53 @@ extern "C" void sheng_backlight_display(bool on) {
           if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);}
 }
 
+extern "C" uint32_t babylon_oled_current_dbv(void) {
+    return currentOledDbv();
+}
+
+extern "C" void babylon_backlight_on_inner_active(void) {
+    __atomic_store_n(&gInnerDarkened, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0u) {
+        if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);
+    }
+}
+
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).
 // The service starts with the engines' level reads in flight and publishes itself when they are answered.
 extern "C" void sheng_backlight_start(void) {
+    unsigned mode = 1;
+    PE_parse_boot_argn("backlight", &mode, sizeof mode);
+    if (mode == 2) {
+        if (!mapWindow(gDispCc, SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE) ||
+            !mapWindow(gDsi0, SHENG_DISP_DSI0_BASE, 0x1000u)) {fail(1, -12); return;}
+        (void)mapWindow(gDsi1, SHENG_DISP_DSI1_BASE, 0x1000u);
+        // Use the upper half of the reserved 32-bit DSI CMD DMA page (0xd0010000..0xd0010fff,
+        // board.toml owned_memory_outside_reserved) so DMA stays below 4 GiB even on 16/24 GiB RAM.
+        constexpr uint64_t kOledDmaPage = 0xd0010000ULL;
+        constexpr uint32_t kOledDmaOff = 0x800u;
+        IODeviceMemory *dmaMem = IODeviceMemory::withRange(kOledDmaPage, 4096u);
+        gDsiDmaWin.map = dmaMem ? dmaMem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (dmaMem) dmaMem->release();
+        if (!gDsiDmaWin.map) {fail(1, -12); return;}
+        gDsiDmaPa = kOledDmaPage + kOledDmaOff;
+        gDsiDmaVa = reinterpret_cast<uint8_t *>(gDsiDmaWin.map->getVirtualAddress() + kOledDmaOff);
+        if (!gDsiDmaVa || !sheng_disp_dma_pa_valid(gDsiDmaPa, 256u)) {fail(1, -14); return;}
+        bzero(gDsiDmaVa, 256u);
+        gOledDsiMode = true;
+        native_backlight_stats[0] = 1;
+        const bool usable[2] = {false, false};
+        ShengBacklight *backlight = OSTypeAlloc(ShengBacklight);
+        if (!backlight || !backlight->init() || !backlight->attach(IOService::getPlatform()) || !backlight->startBacklight(usable)) {
+            if (backlight) backlight->release();
+            fail(3, -19); return;
+        }
+        backlight->release();
+        IOLog("babylon oled-backlight: ready (DSI0 DCS 0x51 dma=0x%llx)\n", gDsiDmaPa);
+        return;
+    }
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;
     wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);

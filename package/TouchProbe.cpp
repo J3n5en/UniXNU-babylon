@@ -19,6 +19,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
+#include "QcomRpmh.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include "TouchPen.h"
@@ -49,6 +50,10 @@ extern "C" void sheng_pen_update(unsigned kind, unsigned value)
 #endif
 extern "C" {
 #include "GeniSpi.h"
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmacro-redefined"
+#include "GeniI2c.h"
+#pragma clang diagnostic pop
 #include "NvtProtocol.h"
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
@@ -64,6 +69,12 @@ extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import))
 // GopFramebuffer (NativeLegacyDisplay.cpp): 1 while the display panel is powered off or blanked.
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_closed __attribute__((weak_import));
+extern volatile uint32_t babylon_active_display __attribute__((weak_import));
+extern volatile uint32_t babylon_outer_native __attribute__((weak_import));
+extern int sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear_mask, uint32_t set_mask) __attribute__((weak_import));
+volatile uint32_t babylon_sec_touch_stats[8];
+volatile uint32_t babylon_wl2866d_stats[8];
 }
 
 extern "C" {
@@ -244,6 +255,9 @@ struct Session {
     uint64_t levelHz[TB_DFS_LEVELS];
     unsigned level = 0, div = 0;
     uint64_t actualHz = 0;
+    // FTS (babylon) path: reset pin, RSC rail window and chip id.
+    Region tlmmReset, rsc;
+    uint32_t ftsId = 0;
 };
 
 int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
@@ -481,6 +495,29 @@ static inline void touchCostAdd(unsigned slot, uint64_t from) {
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {gTouchSinkContext = context; __atomic_store_n(&gTouchSink, sink, __ATOMIC_RELEASE);}
+static void (*gOuterTouchSink)(void *);
+static void *gOuterTouchSinkContext;
+extern "C" {
+volatile uint32_t babylon_outer_touch_seq, babylon_outer_touch_count;
+volatile int babylon_outer_touch_xs[12], babylon_outer_touch_ys[12], babylon_outer_touch_ids[12];
+void native_outer_touch_set_sink(void (*sink)(void *), void *context) {
+    gOuterTouchSinkContext = context;
+    __atomic_store_n(&gOuterTouchSink, sink, __ATOMIC_RELEASE);
+}
+}
+static void publishOuter(unsigned count, const nvt_contact *c) {
+    babylon_outer_touch_seq = babylon_outer_touch_seq + 1;
+    __asm__ volatile("dmb ish" ::: "memory");
+    babylon_outer_touch_count = count;
+    for (unsigned i = 0; i < count && i < NVT_SLOTS; ++i) {
+        babylon_outer_touch_xs[i] = c[i].x;
+        babylon_outer_touch_ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
+        babylon_outer_touch_ids[i] = c[i].tracking_id;
+    }
+    __asm__ volatile("dmb ish" ::: "memory");
+    babylon_outer_touch_seq = babylon_outer_touch_seq + 1;
+    if (void (*sink)(void *) = __atomic_load_n(&gOuterTouchSink, __ATOMIC_ACQUIRE)) sink(gOuterTouchSinkContext);
+}
 // Set while the scripted input (swipe) holds a contact down: the panel's own empty frames, which it reports about 110 times a second
 // with no finger on it, would lift that contact after every scripted frame (int-283: 1247 one-frame strokes, no swipe ever reached the UI).
 volatile bool gScriptedDown;
@@ -581,7 +618,8 @@ bool enable(Session &s) {
     s.vals[5] = rd32(s.gccS4.va, TB_HALT_S4 & 0xfff);
     if (!ok) {fail(2, -110); return false;}   // never touch the engine without running clocks
     const uint32_t cfg = tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_6MA);
-    for (unsigned i = 0; i < 4; ++i) wr32(s.tlmmSpi.va, i * TB_GPIO_STRIDE, cfg);
+    for (unsigned i = 0; i < 3; ++i) wr32(s.tlmmSpi.va, i * TB_GPIO_STRIDE, cfg);
+    wr32(s.tlmmSpi.va, 3 * TB_GPIO_STRIDE, tb_pin_cfg(TB_FUNC_QUP1_SE4, TB_DRIVE_16MA) | TB_PULL_UP);
     for (unsigned i = 0; i < 4; ++i) s.vals[9 + i] = rd32(s.tlmmSpi.va, i * TB_GPIO_STRIDE);
     mark(s, 3);   // the next accesses touch the engine: if the page freezes here, the engine access hung
     if (!mapRegion(TB_QUP_WRAPPER_BASE, 0x2000, s.wrapper) || !mapRegion(TB_SE_BASE, TB_SE_SIZE, s.se)) {fail(3, -12); return false;}
@@ -867,12 +905,408 @@ static void armSpiEngineIrq(Session &s) {
     native_touch_spi_wait[0] = 1;
 }
 
+// ---- ST FingerTip FST2 (babylon) ---------------------------------------------------------------
+static const uint8_t kFtsOpHwWrite = 0xfa;
+static const uint8_t kFtsOpHwRead = 0xfb;
+static const uint8_t kFtsOpFwWrite = 0xb2;
+static const uint8_t kFtsOpFwRead = 0xb1;
+static const uint8_t kFtsOpHdmRead = 0xb7;
+static const uint32_t kFtsFwFifo = 0x0060;
+static const uint32_t kFtsFwScanMode = 0x0010;
+static const uint32_t kFtsFwHdmReq = 0x0023;
+static const uint32_t kFtsEventSize = 8;
+static const uint8_t kFtsEventReady = 0x03, kFtsEventEnter = 0x13, kFtsEventMotion = 0x23, kFtsEventLeave = 0x33,
+                     kFtsEventError = 0xf3;
+static const unsigned kFtsMaxTouches = 10;
+
+static int ftsTransfer(struct geni_spi &spi, uint8_t op, uint32_t address, unsigned address_bytes, const uint8_t *tx,
+                       uint8_t *rx, uint32_t length, uint8_t *txbuf, uint8_t *rxbuf, uint32_t buf_len) {
+    const uint32_t head = 1 + address_bytes;
+    const uint32_t total = head + (rx ? 1 + length : length);
+    if (total > buf_len) return -22;
+    memset(txbuf, 0, total);
+    txbuf[0] = op;
+    for (unsigned i = 0; i < address_bytes; ++i) txbuf[1 + i] = static_cast<uint8_t>(address >> (8 * (address_bytes - 1 - i)));
+    if (!rx && tx && length) memcpy(txbuf + head, tx, length);
+    int r = geni_spi_transfer(&spi, txbuf, rx ? rxbuf : nullptr, total, 0);
+    if (r) return r;
+    if (rx && length) memcpy(rx, rxbuf + head + 1, length);
+    return 0;
+}
+
+static int ftsHwWrite8(struct geni_spi &spi, uint32_t address, uint8_t value, uint8_t *txbuf, uint8_t *rxbuf, uint32_t buf_len) {
+    return ftsTransfer(spi, kFtsOpHwWrite, address, 4, &value, nullptr, 1, txbuf, rxbuf, buf_len);
+}
+
+static int ftsHwRead(struct geni_spi &spi, uint32_t address, uint8_t *data, uint32_t length, uint8_t *txbuf, uint8_t *rxbuf,
+                     uint32_t buf_len) {
+    return ftsTransfer(spi, kFtsOpHwRead, address, 4, nullptr, data, length, txbuf, rxbuf, buf_len);
+}
+
+static uint32_t gSecTouchEnabled = 0;
+
+static int ftsFwWrite8(struct geni_spi &spi, uint32_t address, uint8_t value) {
+    uint8_t tx[64];
+    const uint32_t head = 3;
+    if (head + 1 > sizeof tx) return -22;
+    memset(tx, 0, head + 1);
+    tx[0] = kFtsOpFwWrite;
+    tx[1] = static_cast<uint8_t>(address >> 8);
+    tx[2] = static_cast<uint8_t>(address);
+    tx[3] = value;
+    return geni_spi_transfer(&spi, tx, nullptr, head + 1, 0);
+}
+
+static int ftsFwRead(struct geni_spi &spi, uint8_t op, uint32_t address, uint8_t *data, uint32_t length) {
+    uint8_t tx[64], rx[64];
+    const uint32_t head = 3;
+    const uint32_t total = head + 1 + length;
+    if (total > sizeof tx || total > sizeof rx) return -22;
+    memset(tx, 0, total);
+    memset(rx, 0, total);
+    tx[0] = op;
+    tx[1] = static_cast<uint8_t>(address >> 8);
+    tx[2] = static_cast<uint8_t>(address);
+    const int r = geni_spi_transfer(&spi, tx, rx, total, 0);
+    if (r) return r;
+    memcpy(data, rx + head + 1, length);
+    return 0;
+}
+
+static int ftsReadEvent(struct geni_spi &spi, uint8_t *event) {
+    return ftsFwRead(spi, kFtsOpFwRead, kFtsFwFifo, event, kFtsEventSize);
+}
+
+struct FtsSysInfo {uint32_t max_x, max_y, fw_ver, config_ver, chip_x, chip_y; bool valid;};
+
+static FtsSysInfo ftsSysInfo(struct geni_spi &spi) {
+    FtsSysInfo info = {TB_FTS_X_MAX, TB_FTS_Y_MAX, 0, 0, 0, 0, false};
+    uint8_t done = 0xff, block[32] = {0};
+    if (ftsFwWrite8(spi, kFtsFwHdmReq, 0x01)) return info;
+    for (int i = 0; i < 300 && done != 0; ++i) {
+        IOSleep(10);
+        if (ftsFwRead(spi, kFtsOpFwRead, kFtsFwHdmReq, &done, 1)) return info;
+    }
+    if (done != 0 || ftsFwRead(spi, kFtsOpHdmRead, 0x0000, block, sizeof block) || block[0] != 0x01) return info;
+    info.fw_ver = block[16] | block[17] << 8;
+    info.config_ver = block[22] | block[23] << 8;
+    info.chip_x = block[24] | block[25] << 8;
+    info.chip_y = block[26] | block[27] << 8;
+    info.valid = true;
+    IOLog("babylon fts: fw=%04x config=%04x chip=%u,%u scaling=%ux%u\n",
+          info.fw_ver, info.config_ver, info.chip_x, info.chip_y, info.max_x, info.max_y);
+    return info;
+}
+
+static int ftsScanOn(struct geni_spi &spi) {
+    return ftsFwWrite8(spi, kFtsFwScanMode, 0x01);
+}
+
+static bool ftsAwaitReady(struct geni_spi &spi) {
+    uint8_t e[kFtsEventSize];
+    for (int i = 0; i < 100; ++i) {
+        if (!ftsReadEvent(spi, e) && e[0] == kFtsEventReady) return true;
+        IOSleep(10);
+    }
+    return false;
+}
+
+struct FtsContact {bool down; uint32_t x, y;};
+
+static void ftsMapPoint(uint32_t tx, uint32_t ty, uint32_t max_x, uint32_t max_y, unsigned flip,
+                        uint32_t *out_x, uint32_t *out_y, uint32_t *out_y_raw) {
+    if (tx >= max_x) tx = max_x - 1;
+    if (ty >= max_y) ty = max_y - 1;
+    uint32_t u, v;
+    if (flip & 4) {u = tx * 65535u / (max_x - 1); v = ty * 65535u / (max_y - 1);}
+    else          {u = ty * 65535u / (max_y - 1); v = tx * 65535u / (max_x - 1);}
+    if (flip & 1) u = 65535u - u;
+    if (flip & 2) v = 65535u - v;
+    uint32_t px = u * (TB_FTS_PUBLISH_X_MAX - 1) / 65535u;
+    uint32_t py = v * (TB_FTS_PUBLISH_Y_MAX - 1) / 65535u;
+    if (px >= TB_FTS_PUBLISH_X_MAX) px = TB_FTS_PUBLISH_X_MAX - 1;
+    if (py >= TB_FTS_PUBLISH_Y_MAX) py = TB_FTS_PUBLISH_Y_MAX - 1;
+    *out_x = px;
+    *out_y = py;
+    *out_y_raw = (TB_FTS_PUBLISH_Y_MAX - 1) - py;
+}
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static void ftsTickleUserActivity() {
+    static uint64_t lastActivityMs = 0;
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+    const uint64_t nowMs = penTicksToNs(mach_absolute_time()) / 1000000ull;
+    if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < 3000ull) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        lastActivityMs = nowMs ? nowMs : 1ull;
+        root->requestUserActive(root, "babylon touch");
+    }
+}
+#endif
+
+static void ftsReset(Session &s);
+static int ftsConfigureSpi4(struct geni_spi &spi, uint8_t *txbuf, uint8_t *rxbuf, uint32_t buf_len);
+
+static void ftsEventLoop(Session &s) {
+    struct geni_spi &spi = s.spi;
+    unsigned flip = 2;
+    PE_parse_boot_argn("fts-flip", &flip, sizeof flip);
+    if (flip > 7) flip = 2;
+
+    uint8_t txbuf[64], rxbuf[64];
+    ftsReset(s);
+    if (ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf)) return;
+    ftsAwaitReady(spi);
+    ftsSysInfo(spi);
+    if (ftsScanOn(spi)) return;
+
+    FtsContact contact[kFtsMaxTouches] = {};
+    unsigned frames = 0, events = 0, errors = 0;
+    unsigned fastPolls = 0;
+    bool wasYielded = false;
+    bool sawSleep = false;
+    unsigned errStreak = 0;
+
+    auto releaseAll = [&]() {
+        bool hadDown = false;
+        for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+            if (contact[i].down) {contact[i].down = false; hadDown = true;}
+            contact[i].x = contact[i].y = 0;
+        }
+        if (hadDown) {
+            nvt_contact none[1] = {};
+            publish(0, none);
+        }
+    };
+    auto drainFifo = [&]() {
+        uint8_t ev[kFtsEventSize];
+        for (unsigned i = 0; i < 64u; ++i) {
+            const int r = ftsReadEvent(spi, ev);
+            if (r || ev[0] == 0x00 || ev[0] == 0xff) break;
+        }
+    };
+    auto reinitChip = [&]() {
+        ftsReset(s);
+        if (!ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf)) {
+            ftsAwaitReady(spi);
+            (void)ftsScanOn(spi);
+        }
+        drainFifo();
+    };
+
+    for (;;) {
+        const bool sleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t dispMode = &babylon_active_display ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
+        const bool folded = gSecTouchEnabled && (dispMode == 1u || (&babylon_fold_closed &&
+                            __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0));
+        if (sleeping || panelOff || folded) {
+            if (sleeping) sawSleep = true;
+            if (!wasYielded) {
+                releaseAll();
+                wasYielded = true;
+            }
+            fastPolls = 0;
+            IOSleep(50);
+            continue;
+        }
+        if (wasYielded) {
+            wasYielded = false;
+            releaseAll();
+            if (sawSleep) {
+                sawSleep = false;
+                errStreak = 0;
+                reinitChip();
+            } else {
+                drainFifo();
+                (void)ftsScanOn(spi);
+            }
+        }
+        bool changed = false;
+        for (unsigned n = 0; n < 100; ++n) {
+            uint8_t e[kFtsEventSize];
+            const int r = ftsReadEvent(spi, e);
+            if (r) {
+                ++errors;
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+                    if (contact[i].down) {contact[i].down = false; changed = true;}
+                    contact[i].x = contact[i].y = 0;
+                }
+                if (++errStreak >= 3u) {errStreak = 0; reinitChip();}
+                break;
+            }
+            if (e[0] == 0x00 || e[0] == 0xff) break;
+            ++events;
+            const uint32_t id = e[1] >> 4, kind = e[1] & 0xf;
+            if (e[0] == kFtsEventError) {
+                ++errors;
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+                    if (contact[i].down) {contact[i].down = false; changed = true;}
+                    contact[i].x = contact[i].y = 0;
+                }
+                if (++errStreak >= 3u) {errStreak = 0; reinitChip(); break;}
+                continue;
+            }
+            errStreak = 0;
+            if (e[0] == kFtsEventReady) {
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {contact[i].down = false; contact[i].x = contact[i].y = 0;}
+                ftsScanOn(spi);
+                changed = true;
+                continue;
+            }
+            if (id >= kFtsMaxTouches) continue;
+            if (e[0] == kFtsEventLeave) {
+                if (contact[id].down) {contact[id].down = false; changed = true;}
+                contact[id].x = contact[id].y = 0;
+                continue;
+            }
+            if (e[0] != kFtsEventEnter && e[0] != kFtsEventMotion) continue;
+            if (kind == 0) continue;
+            const uint32_t tx = e[2] | e[3] << 8, ty = e[4] | e[5] << 8;
+            uint32_t px, py, pyRaw;
+            ftsMapPoint(tx, ty, TB_FTS_X_MAX, TB_FTS_Y_MAX, flip, &px, &py, &pyRaw);
+            if (!contact[id].down || contact[id].x != px || contact[id].y != pyRaw) {
+                contact[id].down = true;
+                contact[id].x = px;
+                contact[id].y = pyRaw;
+                changed = true;
+            }
+        }
+        if (changed) {
+            nvt_contact out[NVT_SLOTS];
+            unsigned n = 0;
+            for (unsigned i = 0; i < kFtsMaxTouches && n < NVT_SLOTS; ++i) {
+                if (!contact[i].down) continue;
+                out[n].slot = static_cast<int>(n);
+                out[n].tracking_id = static_cast<int>(i) + 1;
+                out[n].x = static_cast<int>(contact[i].x);
+                out[n].y = static_cast<int>(contact[i].y);
+                out[n].peak = out[n].area = out[n].weight = 0;
+                ++n;
+            }
+            publish(n, out);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (n > 0) ftsTickleUserActivity();
+#endif
+            ++frames;
+            native_touch_frames = frames;
+            native_touch_contacts = n;
+            if (n) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
+        }
+        if ((frames & 0x3f) == 0 && frames) {
+            native_touch_valid = events;
+            native_touch_error = static_cast<int>(errors);
+        }
+        bool anyDown = changed;
+        for (unsigned i = 0; !anyDown && i < kFtsMaxTouches; ++i) anyDown = contact[i].down;
+        if (anyDown) fastPolls = 25u;
+        if (fastPolls > 0u) {--fastPolls; IOSleep(4);}
+        else IOSleep(10);
+    }
+}
+
+static int ftsConfigureSpi4(struct geni_spi &spi, uint8_t *txbuf, uint8_t *rxbuf, uint32_t buf_len) {
+    int r = ftsHwWrite8(spi, TB_FTS_HW_GPIO_PU, TB_FTS_HW_GPIO_PU_VALUE, txbuf, rxbuf, buf_len);
+    if (r) return r;
+    r = ftsHwWrite8(spi, TB_FTS_HW_MISO_CONFIG, TB_FTS_HW_MISO_VALUE, txbuf, rxbuf, buf_len);
+    if (r) return r;
+    return ftsHwWrite8(spi, TB_FTS_HW_SPI4_CONFIG, TB_FTS_HW_SPI4_VALUE, txbuf, rxbuf, buf_len);
+}
+
+static void ftsReset(Session &s) {
+    if (!s.tlmmReset.va) return;
+    volatile uint32_t *ctl = reinterpret_cast<volatile uint32_t *>(s.tlmmReset.va);
+    ctl[0] = tb_pin_cfg(0, TB_FTS_DRIVE_6MA) | (1u << 9);
+    __asm__ volatile("dsb sy" ::: "memory");
+    ctl[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(20);
+    ctl[1] = 2;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOSleep(50);
+}
+
+static int ftsProbe(Session &s, unsigned hz) {
+    uint8_t txbuf[64], rxbuf[64];
+    if (!mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(TB_FTS_GPIO_RESET), 0x1000, s.tlmmReset)) {fail(1, -12); return 1;}
+    ftsReset(s);
+    s.level = 0;
+    s.div = 0;
+    s.actualHz = 0;
+    mark(s, 30);
+    int r = geni_spi_setup(&s.spi, ((TB_FTS_SPI_MODE & 1) ? GENI_SPI_CPHA : 0) | ((TB_FTS_SPI_MODE & 2) ? GENI_SPI_CPOL : 0), 0);
+    if (r) {fail(3, r); return 3;}
+    (void)hz;
+    mark(s, 32);
+    r = ftsConfigureSpi4(s.spi, txbuf, rxbuf, sizeof txbuf);
+    if (r) {fail(3, r); return 3;}
+    mark(s, 33);
+    uint8_t id[2] = {0, 0};
+    r = ftsHwRead(s.spi, TB_FTS_HW_CHIP_ID, id, 2, txbuf, rxbuf, sizeof txbuf);
+    if (r) {fail(3, r); return 3;}
+    s.chip.id[0] = id[0];
+    s.chip.id[1] = id[1];
+    s.ftsId = (static_cast<uint32_t>(id[0]) << 8) | id[1];
+    s.vals[18] = s.ftsId;
+    mark(s, 34);
+    if (s.ftsId != TB_FTS_CHIP_ID) {fail(3, -19); return 3;}
+    return 0;
+}
+
+[[maybe_unused]] static bool ftsRail(Session &s) {
+    constexpr size_t kDbSize = 0x20000;
+    struct CmdDbCopy {
+        uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize));
+        ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}
+    } copy;
+    uint8_t *const db = copy.bytes;
+    if (!db) return false;
+    Region dbw;
+    if (!mapRegion(0x81c60000ULL, kDbSize, dbw)) return false;
+    for (size_t i = 0; i < kDbSize; i += 4) {const uint32_t w = rd32(dbw.va, static_cast<uint32_t>(i)); memcpy(db + i, &w, 4);}
+    QcomRpmhResource dvdd, avdd;
+    if (qcom_cmd_db_find(db, kDbSize, TB_FTS_DVDD_RESOURCE, &dvdd)) return false;
+    if (qcom_cmd_db_find(db, kDbSize, TB_FTS_AVDD_RESOURCE, &avdd)) return false;
+    if (!mapRegion(TB_FTS_RSC_BASE, TB_FTS_RSC_SIZE, s.rsc)) return false;
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(s.rsc.va, 0));
+    {
+        AppsSmmuLock tcsOwner;
+        const uint32_t bit = 1u << TB_FTS_RSC_TCS;
+        wr32(s.rsc.va, 0xd00 + 0x00, rd32(s.rsc.va, 0xd00 + 0x00) | bit);
+        auto waitSet = [&](uint32_t reg, uint32_t mask) {
+            for (unsigned i = 0; i < 1000; ++i) {
+                if (rd32(s.rsc.va, reg) & mask) return true;
+                IODelay(10);
+            }
+            return false;
+        };
+        auto vote = [&](uint32_t base, uint32_t mv) {
+            uint32_t address[3] = {base, base + 4, base + 8};
+            uint32_t data[3] = {mv, 1, 7};
+            QcomRpmhWrite writes[32];
+            waitSet(0xd00 + layout.status, 0xffffffffu);
+            const unsigned n = qcom_rpmh_active_request(&layout, TB_FTS_RSC_TCS, address, data, 3, writes, 32);
+            for (unsigned i = 0; i < n; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+            waitSet(0xd00 + layout.irq_status, bit);
+            const unsigned m = qcom_rpmh_finish(&layout, TB_FTS_RSC_TCS, writes, 32);
+            for (unsigned i = 0; i < m; ++i) wr32(s.rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+        };
+        vote(dvdd.address, TB_FTS_DVDD_MV);
+        IOSleep(3);
+        vote(avdd.address, TB_FTS_AVDD_MV);
+    }
+    IOSleep(20);
+    return true;
+}
+
 static void touchThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(),"touch");
     Session *s = static_cast<Session *>(IOMallocType(Session));
     if (!s) {fail(0, -12); return;}
     bzero(s, sizeof *s);
     unsigned stage = native_touch_stage_req, hz = TB_SPI_DEFAULT_HZ;
+    const bool ftsMode = TB_IS_FTS_BOARD && stage >= 3;
     PE_parse_boot_argn("touch-hz", &hz, sizeof hz);
     if (hz < 100000 || hz > TB_SPI_MAX_HZ) hz = TB_SPI_DEFAULT_HZ;
     do {
@@ -884,6 +1318,15 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 2;
         rows(*s);
         if (stage < 3) break;
+        if (ftsMode) {
+            if (!TB_FTS_RAILS_SKIPPED && !ftsRail(*s)) {fail(2, -6); rows(*s); break;}
+            if (!openBus(*s, TB_FTS_SPI_HZ) || !configureClock(*s, TB_FTS_SPI_HZ)) break;
+            if (ftsProbe(*s, TB_FTS_SPI_HZ)) {rows(*s); break;}
+            native_touch_stage_done = 3;
+            rows(*s);
+            ftsEventLoop(*s);
+            break;
+        }
         if (!openBus(*s, hz) || !configureClock(*s, hz)) break;
         s->tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
         s->rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
@@ -941,6 +1384,7 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 3;
         rows(*s);
         if (stage < 4) break;
+        if (TB_IS_FTS_BOARD) {fail(8, -19); rows(*s); break;}
         if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {fail(8, -2); break;}
         mark(*s, 8);
         struct nvt_fw fw;
@@ -1578,14 +2022,431 @@ static void swipeThread(void *parameter, wait_result_t) {
     stroke(1, 8000, 10160, 22000, 10160, 38);    // back to page 1, which the run's closing screenshot then shows
 }
 
+// Power up Willsemi WL2866D LDO2 (dvdd2 = 1.8V) & LDO4 (avdd2 = 3.3V) on qupv3_hub_i2c3@98c000
+// (GPIO 22/23 func 1, addr 0x28) for babylon's outer touch controller (st,spi-sec).
+// Preserves LDO1 (sec-vddio) & LDO3 (sec-vci) bits in reg 0x0E.
+static void babylonPowerSecTouchWl2866d() {
+    volatile uint32_t *w = babylon_wl2866d_stats;
+    w[0] = 1u;
+    Region gcc17, gcc23, gccVote, tlmmI2c, seI2c;
+    if (!mapRegion(TB_GCC_BASE + 0x17000, 0x1000, gcc17) ||
+        !mapRegion(TB_GCC_BASE + 0x23000, 0x1000, gcc23) ||
+        !mapRegion(TB_GCC_BASE + 0x52000, 0x1000, gccVote) ||
+        !mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(22u), 2 * TB_GPIO_STRIDE, tlmmI2c) ||
+        !mapRegion(TB_SEC_WL2866D_I2C_BASE, TB_SEC_SE_SIZE, seI2c)) {
+        w[0] = static_cast<uint32_t>(-1);
+        return;
+    }
+    constexpr uint32_t kVoteBits = (1u << 7) | (1u << 8) | (1u << 13); // s_ahb, core, i2c_s3
+    if (sm8550_gcc_update32) {
+        if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gccVote.va + 0x008u), 0u, kVoteBits)) {
+            w[0] = static_cast<uint32_t>(-2);
+            return;
+        }
+    } else {
+        wr32(gccVote.va, 0x008u, rd32(gccVote.va, 0x008u) | kVoteBits);
+    }
+    auto running = [](uint32_t cbcr) { return !(cbcr & TB_CBCR_CLK_OFF) || (cbcr & 2u); };
+    bool clkOk = false;
+    for (unsigned i = 0; i < 2000 && !clkOk; ++i) {
+        clkOk = running(rd32(gcc23.va, 0x140u)) &&
+                !(rd32(gcc23.va, 0x144u) & TB_CBCR_CLK_OFF) &&
+                !(rd32(gcc17.va, 0x058u) & TB_CBCR_CLK_OFF);
+        if (!clkOk) IODelay(10);
+    }
+    if (!clkOk) { w[0] = static_cast<uint32_t>(-3); return; }
+    // GPIO 22 (SDA) & GPIO 23 (SCL): func 1 (i2chub0_se3), 2 mA, pull-up.
+    const uint32_t i2cPin = (1u << 2) | TB_PULL_UP;
+    wr32(tlmmI2c.va, 0u, i2cPin);
+    wr32(tlmmI2c.va, TB_GPIO_STRIDE, i2cPin);
+    const uint32_t proto = (rd32(seI2c.va, GENI_FW_REVISION) >> 8) & 0xffu;
+    if (proto != GENI_PROTO_I2C) { w[4] = proto; w[0] = static_cast<uint32_t>(-4); return; }
+    if (!(rd32(seI2c.va, GENI_CLK_CFG) & 1u) || !rd32(seI2c.va, GENI_SCL_COUNTERS)) {
+        wr32(seI2c.va, 0x28u, rd32(seI2c.va, 0x28u) | 0x7fu);
+        wr32(seI2c.va, 0xe30u, rd32(seI2c.va, 0xe30u) | 0xfu);
+        wr32(seI2c.va, 0x24u, 0x7fu);
+        wr32(seI2c.va, 0x20u, 1u);
+        wr32(seI2c.va, 0xe18u, 0u);
+        wr32(seI2c.va, 0x7cu, 0u);
+        wr32(seI2c.va, GENI_CLK_CFG, (2u << 4) | 1u);
+        wr32(seI2c.va, GENI_SCL_COUNTERS, (5u << 20) | (11u << 10) | 22u);
+    }
+    GeniI2c bus = {};
+    const GeniIo gio = {ioRd, ioWr, reinterpret_cast<void *>(seI2c.va)};
+    uint32_t cfg = 0;
+    if (geni_i2c_prepare(&bus, &gio, 0x28u, &cfg)) { w[4] = cfg; w[0] = static_cast<uint32_t>(-5); return; }
+    w[4] = cfg;
+    auto pollDone = [&]() -> bool {
+        for (unsigned i = 0; i < 4000; ++i) {
+            const int r = geni_i2c_poll(&bus);
+            if (r == GeniDone) return true;
+            if (r == GeniFailed) { w[5] = bus.error_status | ((uint32_t)bus.error << 24); return false; }
+            IODelay(10);
+        }
+        (void)geni_i2c_timeout(&bus);
+        w[5] = 0xee000000u | bus.error_status;
+        return false;
+    };
+    auto rdReg = [&](uint8_t reg, uint8_t &val) -> bool {
+        if (geni_i2c_start_read(&bus, reg) || !pollDone()) return false;
+        val = bus.data;
+        return true;
+    };
+    auto wrReg = [&](uint8_t reg, uint8_t val) -> bool {
+        return !geni_i2c_start_write(&bus, reg, val) && pollDone();
+    };
+    uint8_t chipId = 0, enBefore = 0, enAfter = 0;
+    if (!rdReg(0x00u, chipId)) { w[0] = static_cast<uint32_t>(-6); return; }
+    w[1] = chipId;
+    if (!rdReg(0x0eu, enBefore)) { w[0] = static_cast<uint32_t>(-7); return; }
+    w[2] = enBefore;
+    // LDO2 (dvdd2 = 1.8V -> (1800-600)/6 = 200 = 0xC8), LDO4 (avdd2 = 3.3V -> (3300-1200)/12.5 = 168 = 0xA8).
+    if (!wrReg(0x04u, 0xc8u) || !wrReg(0x06u, 0xa8u) || !wrReg(0x0eu, static_cast<uint8_t>(enBefore | 0x0au))) {
+        w[0] = static_cast<uint32_t>(-8);
+        return;
+    }
+    (void)rdReg(0x0eu, enAfter);
+    w[3] = enAfter;
+    w[0] = 2u;
+    IOSleep(15);
+    IOLog("babylon wl2866d: id=0x%02x en=0x%02x->0x%02x cfg=0x%x\n", chipId, enBefore, enAfter, cfg);
+}
+
+static void secFtsThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "babylon sec-touch");
+    volatile uint32_t *st = babylon_sec_touch_stats;
+    st[0] = 1;
+    babylonPowerSecTouchWl2866d();
+    Region gccLow, gcc1e, gcc23, gccVote, tlmmSpi, tlmmRst, wrapper, se, smmu;
+    if (!mapRegion(TB_GCC_BASE + 0x0000, 0x1000, gccLow) || !mapRegion(TB_GCC_BASE + 0x1e000, 0x1000, gcc1e) ||
+        !mapRegion(TB_GCC_BASE + 0x23000, 0x1000, gcc23) || !mapRegion(TB_GCC_BASE + 0x52000, 0x1000, gccVote) ||
+        !mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(TB_SEC_GPIO_SPI_MISO), 4 * TB_GPIO_STRIDE, tlmmSpi) ||
+        !mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(TB_SEC_FTS_GPIO_RESET), 0x1000, tlmmRst)) {
+        st[0] = static_cast<uint32_t>(-1);
+        return;
+    }
+    wr32(gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
+    for (unsigned i = 0; i < 10000 && !(rd32(gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
+    wr32(gccVote.va, TB_SEC_GCC_VOTE_ENABLE & 0xfff, rd32(gccVote.va, TB_SEC_GCC_VOTE_ENABLE & 0xfff) | TB_SEC_VOTE_ALL);
+    auto running = [](uint32_t cbcr) {return !(cbcr & TB_CBCR_CLK_OFF) || (cbcr & 2u);};
+    bool ok = false;
+    for (unsigned i = 0; i < 2000 && !ok; ++i) {
+        ok = running(rd32(gcc23.va, TB_SEC_HALT_M_AHB & 0xfff)) && running(rd32(gcc23.va, TB_SEC_HALT_S_AHB & 0xfff)) &&
+             !(rd32(gcc23.va, TB_SEC_HALT_CORE & 0xfff) & TB_CBCR_CLK_OFF) &&
+             !(rd32(gcc23.va, TB_SEC_HALT_CORE_2X & 0xfff) & TB_CBCR_CLK_OFF) &&
+             !(rd32(gcc1e.va, TB_SEC_HALT_SE0 & 0xfff) & TB_CBCR_CLK_OFF);
+        if (!ok) IODelay(10);
+    }
+    if (!ok) {st[0] = static_cast<uint32_t>(-2); return;}
+    const uint32_t pinCfg = tb_pin_cfg(TB_SEC_FUNC_QUP2_SE0, TB_DRIVE_6MA);
+    for (unsigned i = 0; i < 3; ++i) wr32(tlmmSpi.va, i * TB_GPIO_STRIDE, pinCfg);
+    wr32(tlmmSpi.va, 3 * TB_GPIO_STRIDE, pinCfg | TB_PULL_UP);
+    if (!mapRegion(TB_SEC_QUP_WRAPPER_BASE, 0x2000, wrapper) || !mapRegion(TB_SEC_SE_BASE, TB_SEC_SE_SIZE, se)) {
+        st[0] = static_cast<uint32_t>(-3);
+        return;
+    }
+    struct geni_spi spi = {};
+    spi.se = (struct geni_io){reinterpret_cast<void *>(se.va), ioRd, ioWr, ioDelayUs};
+    spi.wrapper = (struct geni_io){reinterpret_cast<void *>(wrapper.va), ioRd, ioWr, ioDelayUs};
+    spi.poll_limit = 400000;
+    spi.poll_only = 2;
+    if (geni_spi_read_info(&spi)) {st[0] = static_cast<uint32_t>(-4); return;}
+    IOBufferMemoryDescriptor *dmaMem = nullptr;
+    if (spi.info.fifo_disabled) {
+        dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+            static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+            2 * kDmaBytes, 0xfffffff000ULL);
+        if (!dmaMem || dmaMem->prepare() != kIOReturnSuccess) {st[0] = static_cast<uint32_t>(-5); return;}
+        addr64_t segLen = 0;
+        const uint64_t dmaPhys = dmaMem->getPhysicalSegment(0, &segLen);
+        uint8_t *virt = static_cast<uint8_t *>(dmaMem->getBytesNoCopy());
+        if (!virt || !dmaPhys || segLen < 2 * kDmaBytes || !mapRegion(TB_APPS_SMMU_BASE, TB_APPS_SMMU_SIZE, smmu)) {
+            st[0] = static_cast<uint32_t>(-6);
+            return;
+        }
+        memset(virt, 0, 2 * kDmaBytes);
+        cacheRange(virt, 2 * kDmaBytes, 1);
+        AppsSmmuLock smmuGuard;
+        if (!smmuGuard.ready()) {st[0] = static_cast<uint32_t>(-7); return;}
+        struct smmu_io io = {reinterpret_cast<void *>(smmu.va), smmuRd, smmuWr};
+        struct smmu_plan plan = smmu_plan_bypass(&io, TB_SEC_QUP_SMMU_SID, dmaPhys, 2 * kDmaBytes);
+        if (plan.error || smmu_configure_bypass(&io, &plan, TB_SEC_QUP_SMMU_SID)) {st[0] = static_cast<uint32_t>(-8); return;}
+        spi.use_dma = 1;
+        spi.dma.clean = dmaClean;
+        spi.dma.clean_inval = dmaCleanInval;
+        spi.dma.inval = dmaInval;
+        spi.dma.tx_virt = virt;
+        spi.dma.rx_virt = virt + kDmaBytes;
+        spi.dma.tx_phys = dmaPhys;
+        spi.dma.rx_phys = dmaPhys + kDmaBytes;
+        spi.dma.size = kDmaBytes;
+    }
+    if (geni_spi_init(&spi)) {st[0] = static_cast<uint32_t>(-9); return;}
+    uint64_t secLevelHz[TB_DFS_LEVELS] = {};
+    for (unsigned l = 0; l < TB_DFS_LEVELS; ++l) {
+        const uint32_t cfg = rd32(gcc1e.va, (TB_SEC_SE0_RCG + TB_RCG_PERF_CFG(l)) & 0xfff);
+        const uint32_t m = rd32(gcc1e.va, (TB_SEC_SE0_RCG + TB_RCG_PERF_M(l)) & 0xfff);
+        const uint32_t n = rd32(gcc1e.va, (TB_SEC_SE0_RCG + TB_RCG_PERF_N(l)) & 0xfff);
+        secLevelHz[l] = tb_dfs_level_hz(cfg, m, n);
+    }
+    struct tb_clock_choice secClk = {};
+    if (tb_choose_clock(secLevelHz, TB_DFS_LEVELS, spi.oversampling, TB_FTS_SPI_HZ, &secClk) ||
+        geni_spi_set_clock(&spi, TB_FTS_SPI_HZ, static_cast<unsigned>(secClk.sclk_hz), secClk.level)) {
+        st[0] = static_cast<uint32_t>(-14);
+        return;
+    }
+    // Reset outer ST FTS2 via GPIO 13.
+    auto secResetPin = [&]() {
+        volatile uint32_t *rst = reinterpret_cast<volatile uint32_t *>(tlmmRst.va);
+        rst[0] = tb_pin_cfg(0, TB_FTS_DRIVE_6MA) | (1u << 9);
+        __asm__ volatile("dsb sy" ::: "memory");
+        rst[1] = 0; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(20);
+        rst[1] = 2; __asm__ volatile("dsb sy" ::: "memory"); IOSleep(50);
+    };
+    secResetPin();
+    if (geni_spi_setup(&spi, ((TB_FTS_SPI_MODE & 1) ? GENI_SPI_CPHA : 0) | ((TB_FTS_SPI_MODE & 2) ? GENI_SPI_CPOL : 0), 0)) {
+        st[0] = static_cast<uint32_t>(-10);
+        return;
+    }
+    uint8_t txbuf[64], rxbuf[64], id[2] = {0, 0};
+    if (ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf) || ftsHwRead(spi, TB_FTS_HW_CHIP_ID, id, 2, txbuf, rxbuf, sizeof txbuf)) {
+        st[0] = static_cast<uint32_t>(-11);
+        return;
+    }
+    const uint32_t chipId = (static_cast<uint32_t>(id[0]) << 8) | id[1];
+    st[1] = chipId;
+    if (chipId != TB_FTS_CHIP_ID && chipId != 0x3640u) {
+        IOLog("babylon sec-touch: unexpected chip id 0x%04x\n", chipId);
+        st[0] = static_cast<uint32_t>(-12);
+        return;
+    }
+    const bool isFtm5 = (chipId == 0x3640u);
+    auto secReadEvent = [&](uint8_t *ev) -> int {
+        if (!isFtm5) return ftsReadEvent(spi, ev);
+        uint8_t tx[16] = {0x87u}, rx[16] = {};
+        const int r = geni_spi_transfer(&spi, tx, rx, 10u, 0);
+        if (r) return r;
+        memcpy(ev, rx + 2, kFtsEventSize); // 1 op byte (0x87) + 1 dummy byte + 8 event bytes
+        return 0;
+    };
+    auto secScanOn = [&]() -> int {
+        if (!isFtm5) return ftsScanOn(spi);
+        uint8_t cmd1[3] = {0xa0u, 0x00u, 0x01u}; // FTS_CMD_SCAN_MODE, SCAN_MODE_ACTIVE, MULTI_TOUCH
+        uint8_t cmd2[3] = {0xa4u, 0x01u, 0x01u}; // FTS_CMD_SYSTEM, SYS_CMD_INT, enable
+        int r = geni_spi_transfer(&spi, cmd1, nullptr, sizeof cmd1, 0);
+        if (r) return r;
+        IOSleep(10);
+        (void)geni_spi_transfer(&spi, cmd2, nullptr, sizeof cmd2, 0);
+        return 0;
+    };
+    if (!isFtm5) {
+        ftsAwaitReady(spi);
+        FtsSysInfo info = ftsSysInfo(spi);
+        st[2] = info.fw_ver;
+    } else {
+        uint8_t ev[kFtsEventSize];
+        for (int i = 0; i < 40; ++i) {
+            if (!secReadEvent(ev) && ev[0] == kFtsEventReady) break;
+            IOSleep(10);
+        }
+    }
+    if (secScanOn()) {st[0] = static_cast<uint32_t>(-13); return;}
+    st[0] = 5;
+    IOLog("babylon sec-touch: ready id=0x%04x proto=%s (%ux%u)\n",
+          chipId, isFtm5 ? "FTM5" : "FST2", TB_SEC_FTS_X_MAX, TB_SEC_FTS_Y_MAX);
+
+    unsigned flip = 4;
+    PE_parse_boot_argn("sec-fts-flip", &flip, sizeof flip);
+    if (flip > 7) flip = 4;
+    FtsContact contact[kFtsMaxTouches] = {};
+    unsigned fastPolls = 0;
+    bool wasYielded = true;
+    bool sawSleep = false;
+    unsigned errStreak = 0;
+    auto releaseAll = [&]() {
+        bool hadDown = false;
+        for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+            if (contact[i].down) {contact[i].down = false; hadDown = true;}
+            contact[i].x = contact[i].y = 0;
+        }
+        if (hadDown) {
+            nvt_contact none[1] = {};
+            publish(0, none);
+            publishOuter(0, none);
+        }
+    };
+    auto secDrainFifo = [&]() {
+        uint8_t ev[kFtsEventSize];
+        for (unsigned i = 0; i < 64u; ++i) {
+            const int r = secReadEvent(ev);
+            if (r || ev[0] == 0x00 || ev[0] == 0xff) break;
+        }
+    };
+    auto secReinitChip = [&]() {
+        secResetPin();
+        (void)geni_spi_setup(&spi, ((TB_FTS_SPI_MODE & 1) ? GENI_SPI_CPHA : 0) | ((TB_FTS_SPI_MODE & 2) ? GENI_SPI_CPOL : 0), 0);
+        if (!ftsConfigureSpi4(spi, txbuf, rxbuf, sizeof txbuf)) {
+            if (!isFtm5) {
+                ftsAwaitReady(spi);
+            } else {
+                uint8_t ev[kFtsEventSize];
+                for (int i = 0; i < 40; ++i) {
+                    if (!secReadEvent(ev) && ev[0] == kFtsEventReady) break;
+                    IOSleep(10);
+                }
+            }
+            (void)secScanOn();
+        }
+        secDrainFifo();
+    };
+    for (;;) {
+        const bool sleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t dispMode = &babylon_active_display ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
+        const bool outerActive = (dispMode >= 1u) || (&babylon_fold_closed && __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0);
+        if (sleeping || panelOff || !outerActive) {
+            if (sleeping) sawSleep = true;
+            if (!wasYielded) {
+                releaseAll();
+                wasYielded = true;
+            }
+            fastPolls = 0;
+            IOSleep(50);
+            continue;
+        }
+        if (wasYielded) {
+            wasYielded = false;
+            releaseAll();
+            if (sawSleep) {
+                sawSleep = false;
+                errStreak = 0;
+                secReinitChip();
+            } else {
+                secDrainFifo();
+                (void)secScanOn();
+            }
+        }
+        const bool nativeOuter = (&babylon_outer_native && __atomic_load_n(&babylon_outer_native, __ATOMIC_ACQUIRE) != 0);
+        bool changed = false;
+        for (unsigned n = 0; n < 100; ++n) {
+            uint8_t e[kFtsEventSize];
+            const int r = secReadEvent(e);
+            if (r) {
+                st[5] = st[5] + 1;
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+                    if (contact[i].down) {contact[i].down = false; changed = true;}
+                    contact[i].x = contact[i].y = 0;
+                }
+                if (++errStreak >= 3u) {errStreak = 0; secReinitChip();}
+                break;
+            }
+            if (e[0] == 0x00 || e[0] == 0xff) break;
+            st[4] = st[4] + 1;
+            const uint32_t cid = e[1] >> 4, kind = e[1] & 0xf;
+            if (e[0] == kFtsEventError) {
+                st[5] = st[5] + 1;
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {
+                    if (contact[i].down) {contact[i].down = false; changed = true;}
+                    contact[i].x = contact[i].y = 0;
+                }
+                if (++errStreak >= 3u) {errStreak = 0; secReinitChip(); break;}
+                continue;
+            }
+            errStreak = 0;
+            if (e[0] == kFtsEventReady) {
+                for (unsigned i = 0; i < kFtsMaxTouches; ++i) {contact[i].down = false; contact[i].x = contact[i].y = 0;}
+                (void)secScanOn();
+                changed = true;
+                continue;
+            }
+            if (cid >= kFtsMaxTouches) continue;
+            if (e[0] == kFtsEventLeave) {
+                if (contact[cid].down) {contact[cid].down = false; changed = true;}
+                contact[cid].x = contact[cid].y = 0;
+                continue;
+            }
+            if (e[0] != kFtsEventEnter && e[0] != kFtsEventMotion) continue;
+            if (kind == 0) continue;
+            if (isFtm5) {
+                st[2] = static_cast<uint32_t>(e[2]) | (static_cast<uint32_t>(e[3]) << 8) |
+                        (static_cast<uint32_t>(e[4]) << 16) | (static_cast<uint32_t>(e[5]) << 24);
+            }
+            uint32_t tx, ty, maxX, maxY;
+            const uint32_t tx16 = static_cast<uint32_t>(e[2]) | (static_cast<uint32_t>(e[3]) << 8);
+            const uint32_t ty16 = static_cast<uint32_t>(e[4]) | (static_cast<uint32_t>(e[5]) << 8);
+            if (isFtm5 && (tx16 > TB_SEC_FTS_X_MAX || ty16 > TB_SEC_FTS_Y_MAX)) {
+                // Standard FTM5 12-bit packing (0..1080 x 0..2520).
+                tx = ((static_cast<uint32_t>(e[3]) & 0x0fu) << 8) | static_cast<uint32_t>(e[2]);
+                ty = (static_cast<uint32_t>(e[4]) << 4) | ((static_cast<uint32_t>(e[3]) & 0xf0u) >> 4);
+                maxX = 1080u;
+                maxY = 2520u;
+            } else {
+                tx = tx16;
+                ty = ty16;
+                maxX = TB_SEC_FTS_X_MAX;
+                maxY = TB_SEC_FTS_Y_MAX;
+            }
+            uint32_t px, py, pyRaw;
+            if (nativeOuter) {
+                // Full-screen 1:1 outer display (1080x2520 native macOS resolution).
+                ftsMapPoint(tx, ty, maxX, maxY, flip, &px, &py, &pyRaw);
+            } else {
+                // Letterboxed 1080x958 viewport centered at y=781..1739 on 1080x2520 outer OLED.
+                const uint32_t yLo = (maxY * 781u) / 2520u;
+                const uint32_t ySpan = (maxY * 958u) / 2520u;
+                uint32_t wy = ty;
+                if (wy < yLo) wy = yLo;
+                if (wy > yLo + ySpan) wy = yLo + ySpan;
+                ftsMapPoint(tx, wy - yLo, maxX, ySpan, flip, &px, &py, &pyRaw);
+            }
+            if (!contact[cid].down || contact[cid].x != px || contact[cid].y != pyRaw) {
+                contact[cid].down = true;
+                contact[cid].x = px;
+                contact[cid].y = pyRaw;
+                changed = true;
+            }
+        }
+        if (changed) {
+            nvt_contact out[NVT_SLOTS];
+            unsigned n = 0;
+            for (unsigned i = 0; i < kFtsMaxTouches && n < NVT_SLOTS; ++i) {
+                if (!contact[i].down) continue;
+                out[n].slot = static_cast<int>(n);
+                out[n].tracking_id = static_cast<int>(i) + 1;
+                out[n].x = static_cast<int>(contact[i].x);
+                out[n].y = static_cast<int>(contact[i].y);
+                out[n].peak = out[n].area = out[n].weight = 0;
+                ++n;
+            }
+            if (nativeOuter) publishOuter(n, out);
+            else publish(n, out);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (n > 0) ftsTickleUserActivity();
+#endif
+            st[3] = st[3] + 1;
+            if (n) {st[6] = static_cast<uint32_t>(out[0].x); st[7] = static_cast<uint32_t>(out[0].y);}
+        }
+        bool anyDown = changed;
+        for (unsigned i = 0; !anyDown && i < kFtsMaxTouches; ++i) anyDown = contact[i].down;
+        if (anyDown) fastPolls = 25u;
+        if (fastPolls > 0u) {--fastPolls; IOSleep(4);}
+        else IOSleep(10);
+    }
+}
+
 extern "C" void native_touch_probe(void) {
     unsigned stage = 0;
     if (!PE_parse_boot_argn("touch", &stage, sizeof stage) || stage < 1 || native_touch_stage_req) return;
-    if (stage > 4) stage = 4;
+    if (stage > 5) stage = 5;
     native_touch_stage_req = stage;
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_touch_error = -12;
+    unsigned secTouch = 0;
+    if (PE_parse_boot_argn("babylon-sec-touch", &secTouch, sizeof secTouch) && secTouch == 1) {
+        gSecTouchEnabled = 1;
+        if (kernel_thread_start(secFtsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    }
     unsigned swipeAfter = 0;
     if (PE_parse_boot_argn("swipe", &swipeAfter, sizeof swipeAfter) && swipeAfter &&
         kernel_thread_start(swipeThread, reinterpret_cast<void *>(uintptr_t(swipeAfter)), &thread) == KERN_SUCCESS)

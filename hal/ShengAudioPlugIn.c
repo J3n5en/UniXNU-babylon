@@ -23,6 +23,7 @@
 #include "ShengAudioAbi.h"
 #include "ShengAudioVolume.h"
 #include "ShengAudioMic.h"
+#include "ShengAudioMicDenoise.h"
 
 enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kInVolume = 6, kMute = 7};
 enum {kShengAudioOutputMuted = 1u << 4};   // shared with AudioProbe.cpp in ShengAudioControl::state
@@ -48,6 +49,8 @@ static UInt32 gIoUsers;
 static _Atomic(Float32) gVolume = 1.0f;   // the volume control's scalar (slider position)
 static _Atomic(Float32) gInVolume = SHENG_AUDIO_MIC_DEFAULT_SCALAR;   // microphone input gain scalar (0.75 = 0 dB)
 static _Atomic(UInt32) gMuted = 0;   // output mute control (0 = unmuted, 1 = muted)
+static _Atomic(UInt32) gMicDenoiseEnabled = 0;   // microphone RNNoise denoise toggle (0 = bypass, 1 = ON)
+static ShengMicDenoise gMicDenoise;
 
 static void syncMutedState(void) {
     if (!gControl) return;
@@ -181,6 +184,20 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     gHost = host;
     // Retired generic effects never restore the legacy ShengEffectsMode preference.
     pthread_mutex_lock(&gLock);
+    (void)sheng_mic_denoise_init(&gMicDenoise);
+    if (gHost && gHost->CopyFromStorage) {
+        CFPropertyListRef saved = NULL;
+        if (gHost->CopyFromStorage(gHost, CFSTR("MicDenoise"), &saved) == 0 && saved) {
+            int savedVal = 0;
+            if (CFGetTypeID(saved) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)saved, kCFNumberIntType, &savedVal)) {
+                atomic_store_explicit(&gMicDenoiseEnabled, savedVal ? 1u : 0u, memory_order_release);
+            } else if (CFGetTypeID(saved) == CFBooleanGetTypeID()) {
+                atomic_store_explicit(&gMicDenoiseEnabled, CFBooleanGetValue((CFBooleanRef)saved) ? 1u : 0u, memory_order_release);
+            }
+            CFRelease(saved);
+        }
+    }
     const int connected = connectService();
     pthread_mutex_unlock(&gLock);
     os_log_error(OS_LOG_DEFAULT, "ShengAudio: loaded, service %{public}s", connected ? "not connected" : "connected");
@@ -220,7 +237,7 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
            (o == kMute && a->mSelector == kAudioBooleanControlPropertyValue) ||
            ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
-           (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
+           (o == kDevice && (a->mSelector == kAudioDevicePropertyNominalSampleRate || a->mSelector == SHENG_AUDIO_MIC_DENOISE_PROPERTY));
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
@@ -243,6 +260,35 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             return kAudioHardwareIllegalOperationError;
         // Advertised read-only; direct legacy zero writes are harmless compatibility no-ops.
         // No storage, notifications or effect activation (including Dolby) is implied.
+        return 0;
+    }
+    if (o == kDevice && a->mSelector == SHENG_AUDIO_MIC_DENOISE_PROPERTY) {
+        if (size != sizeof(CFPropertyListRef) || !data) return kAudioHardwareBadPropertySizeError;
+        CFPropertyListRef value = *(CFPropertyListRef const *)data;
+        if (!value) return kAudioHardwareIllegalOperationError;
+        UInt32 enabled = 0;
+        if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            enabled = CFBooleanGetValue((CFBooleanRef)value) ? 1u : 0u;
+        } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int iv = 0;
+            if (!CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &iv)) return kAudioHardwareIllegalOperationError;
+            enabled = iv ? 1u : 0u;
+        } else {
+            return kAudioHardwareIllegalOperationError;
+        }
+        const UInt32 prev = atomic_exchange_explicit(&gMicDenoiseEnabled, enabled, memory_order_acq_rel);
+        if (gHost && gHost->WriteToStorage) {
+            int iv = (int)enabled;
+            CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &iv);
+            if (num) {
+                (void)gHost->WriteToStorage(gHost, CFSTR("MicDenoise"), num);
+                CFRelease(num);
+            }
+        }
+        if (prev != enabled && gHost && gHost->PropertiesChanged) {
+            AudioObjectPropertyAddress changed = {SHENG_AUDIO_MIC_DENOISE_PROPERTY, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+            gHost->PropertiesChanged(gHost, kDevice, 1, &changed);
+        }
         return 0;
     }
     if (o == kVolume && size >= sizeof(Float32)) {
@@ -309,7 +355,10 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
-    if(o==kDevice && a->mSelector==SHENG_AUDIO_EFFECTS_PROPERTY) {*size=sizeof(CFPropertyListRef);return 0;}
+    if (o == kDevice && (a->mSelector == SHENG_AUDIO_EFFECTS_PROPERTY || a->mSelector == SHENG_AUDIO_MIC_DENOISE_PROPERTY)) {
+        *size = sizeof(CFPropertyListRef);
+        return 0;
+    }
     UInt8 scratch[1024];
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
@@ -339,10 +388,24 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         if(!value)return kAudioHardwareUnspecifiedError;
         *(CFPropertyListRef *)outData=value;*outDataSize=sizeof value;return 0;
     }
-    if(o==kDevice && s==kAudioObjectPropertyCustomPropertyInfoList) {
-        if(inDataSize < sizeof(AudioServerPlugInCustomPropertyInfo))return kAudioHardwareBadPropertySizeError;
-        *(AudioServerPlugInCustomPropertyInfo *)outData=(AudioServerPlugInCustomPropertyInfo){SHENG_AUDIO_EFFECTS_PROPERTY,kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,kAudioServerPlugInCustomPropertyDataTypeNone};
-        *outDataSize=sizeof(AudioServerPlugInCustomPropertyInfo);return 0;
+    if (o == kDevice && s == SHENG_AUDIO_MIC_DENOISE_PROPERTY) {
+        if (inDataSize < sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+        int mode = (int)atomic_load_explicit(&gMicDenoiseEnabled, memory_order_acquire);
+        CFNumberRef value = CFNumberCreate(NULL, kCFNumberIntType, &mode);
+        if (!value) return kAudioHardwareUnspecifiedError;
+        *(CFPropertyListRef *)outData = value;
+        *outDataSize = sizeof(value);
+        return 0;
+    }
+    if (o == kDevice && s == kAudioObjectPropertyCustomPropertyInfoList) {
+        static const AudioServerPlugInCustomPropertyInfo kCustomProps[2] = {
+            { SHENG_AUDIO_EFFECTS_PROPERTY, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+            { SHENG_AUDIO_MIC_DENOISE_PROPERTY, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone },
+        };
+        if (inDataSize < sizeof(kCustomProps)) return kAudioHardwareBadPropertySizeError;
+        memcpy(outData, kCustomProps, sizeof(kCustomProps));
+        *outDataSize = sizeof(kCustomProps);
+        return 0;
     }
     // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
     // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error (i525).
@@ -815,6 +878,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const Float32 inGain = sheng_mic_linear_gain(atomic_load_explicit(&gInVolume, memory_order_acquire));
         if (sheng_mic_read_frames(gIn, SHENG_AUDIO_RING_FRAMES, written, ready, t, frames, inGain, main))
             diag->in_misses += 1;
+        sheng_mic_denoise_process(&gMicDenoise, main, frames, t,
+                                  (int)atomic_load_explicit(&gMicDenoiseEnabled, memory_order_acquire));
     }
     return 0;
 }

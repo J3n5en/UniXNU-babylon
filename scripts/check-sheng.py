@@ -9,7 +9,11 @@ import subprocess
 import tomllib
 
 UEFI = Path(os.environ.get('UNIXNU_UEFI') or 'uefi-sheng')
-PLATFORM = UEFI / 'Platforms/Xiaomi/shengPkg'
+BOARD = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]) / 'board.toml'
+_dsc_rel = tomllib.loads(BOARD.read_text()).get('firmware', {}).get('dsc', 'Platforms/Xiaomi/shengPkg/sheng.dsc') if BOARD.is_file() else 'Platforms/Xiaomi/shengPkg/sheng.dsc'
+PLATFORM = UEFI / Path(_dsc_rel).parent
+DSC_PATH = UEFI / _dsc_rel
+SHENG_PLATFORM = UEFI / 'Platforms/Xiaomi/shengPkg'
 DTB = Path('build/sheng/sheng.dtb')
 
 
@@ -50,12 +54,15 @@ if __name__ == '__main__':
     fd = config['uefi_fd']
     if not any(n == 'UEFI FD' and a == fd['base'] and s == fd['size'] for n, a, s, _ in rows):
         errors.append('FD configuration does not match memory descriptor')
-    dsc = (PLATFORM / 'sheng.dsc').read_text()
+    dsc = DSC_PATH.read_text()
     stack = re.search(r'PcdCPUCoresStackBase\|(0x[0-9a-fA-F]+)', dsc)
     if not stack or not any(n == 'UEFI Stack' and a == int(stack[1], 16) for n, a, _, _ in rows):
         errors.append('Stack configuration does not match memory descriptor')
     dependencies = set()
-    for inc in (PLATFORM / 'Include').glob('*.inc'):
+    inc_dir = PLATFORM / 'Include'
+    if not inc_dir.is_dir() or not list(inc_dir.glob('*.inc')):
+        inc_dir = SHENG_PLATFORM / 'Include'
+    for inc in inc_dir.glob('*.inc'):
         dependencies.update(re.findall(r'Binaries/sheng/[^\s}]+', inc.read_text()))
     missing = sorted(p for p in dependencies if not (UEFI / p).is_file())
     firmware = Path('.cache/firmware/sheng/uefiplat.cfg')

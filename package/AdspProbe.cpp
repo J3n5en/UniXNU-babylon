@@ -58,7 +58,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480,
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
-constexpr unsigned kClients = 4, kQueue = 8;
+constexpr unsigned kClients = 6, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
@@ -267,7 +267,7 @@ int vote(uint32_t lcx, uint32_t lmx) {
 struct ScmResult {int64_t x0; uint64_t x1;};
 ScmResult scm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult result = {-1, 0};
-    for (unsigned busy = 0; busy < 20; ++busy) {
+    for (unsigned busy = 0; busy < 60; ++busy) {
         uint64_t function = qcom_scm_fn(QCOM_SCM_SVC_PIL, command), session = 0;
         unsigned resumes = 0;
         sheng_scm_lock();
@@ -312,7 +312,7 @@ int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sh
 void release(Image &image) {
     if (image.file) sheng_fw_close(image.file);
     if (image.meta) image.meta->release();
-    image.file = nullptr; image.meta = nullptr;
+    bzero(&image, sizeof image);
 }
 int openImage(Image &image, const char *path) {
     int rc = sheng_fw_open(path, &image.file, &image.size);
@@ -478,6 +478,7 @@ void pumpSends() {
 // ---- the bring-up ----
 bool gIrq;
 bool attachIrqs() {
+    if (gIrq) return true;
     if (!armcpu_spi_attach) return false;
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
@@ -510,7 +511,10 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
 }
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
-    const char *sources[3] = {"modem:", "/private/var/firmware/qcom/sm8550/sheng", "/private/var/ngpu/fw"};
+    static const char s_fw0[] __attribute__((section("__DATA_CONST,__const"))) = "modem:";
+    static const char s_fw1[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/firmware/qcom/sm8550/sheng";
+    static const char s_fw2[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/ngpu/fw";
+    const char *sources[3] = {s_fw0, s_fw1, s_fw2};
     const unsigned count = chosen ? 1 : 3;
     if (chosen) sources[0] = chosen;
     int rc = 0;
@@ -558,7 +562,8 @@ bool start() {
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
     if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;}
-    qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+    static const char s_qmp[] __attribute__((section("__DATA_CONST,__const"))) = "{class: image, res: load_state, name: adsp, val: on}";
+    qcom_qmp_send(&gQmp, s_qmp);
     if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
         qcom_qmp_abandon(&gQmp);
         fail(StLoadState, -60); release(dtb); release(adsp); return false;
@@ -638,7 +643,19 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
+    if (mode < 2) return;
+    bool started = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (attempt > 0) {
+            IOSleep(1000);
+            gSlave = 0;
+            gHandedOver = false;
+            native_adsp_text[0] = 0;
+        }
+        if (start()) {started = true; break;}
+        if (native_adsp_stats[0] == -StFirmware && native_adsp_stats[1] == -114) break;
+    }
+    if (!started || !startGlink()) return;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
@@ -688,6 +705,8 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 }
 
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
+extern "C" void babylon_sensors_start(void) __attribute__((weak_import));
+extern "C" void babylon_camera_start(void) __attribute__((weak_import));
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
@@ -697,6 +716,10 @@ extern "C" void sheng_adsp_probe(void) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.
         if (sheng_battery_probe) sheng_battery_probe();
+        // Register fastrpcglink-apps-dsp before the DSP boots so SSC sensor hub can attach.
+        if (babylon_sensors_start) babylon_sensors_start();
+        // Start SM8550 Spectra 680 camera service (0 MMIO when babylon-camera=0 default).
+        if (babylon_camera_start) babylon_camera_start();
     }
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}

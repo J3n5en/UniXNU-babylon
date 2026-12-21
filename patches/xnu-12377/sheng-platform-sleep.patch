@@ -109,3 +109,12 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  			if (lowBatteryCondition || thermalEmergencyState) {
  				if (lowBatteryCondition) {
  					privateSleepSystem(kIOPMSleepReasonLowPower);
+@@ -9320,7 +9333,7 @@
+ 		DLOG("DarkWake: sleepASAP %d, clamshell closed %d, disabled %d/%x, desktopMode %d, ac %d\n",
+ 		    darkWakeToSleepASAP, clamshellClosed, clamshellDisabled, clamshellSleepDisableMask, desktopMode, acAdaptorConnected);
+ 		if (darkWakeToSleepASAP ||
+-		    (clamshellClosed && !(desktopMode && acAdaptorConnected))) {
++		    (clamshellClosed && !clamshellSleepDisableMask && !(desktopMode && acAdaptorConnected))) {
+ 			uint32_t newSleepReason;
+ 
+ 			if (CAP_HIGHEST(kIOPMSystemCapabilityGraphics)) {

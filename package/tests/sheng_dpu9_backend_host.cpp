@@ -109,11 +109,29 @@ int main() {
     const uint32_t wantSched = (1u << 28) | (kNt36532eVpw + kNt36532eVbp + 2032u + 1u);
     assert(mock.dsi[0][kDsiDmaSchedCtrl] == wantSched && mock.dsi[1][kDsiDmaSchedCtrl] == wantSched);
 
+    // 5. SM8550 DPU 9.0 DSPP PCC color matrix (Night Shift) across DSPP0 (0x54000) + DSPP1 (0x56000).
+    assert((ops->capabilities & native_dpu::kCapDsppPcc) != 0u && ops->setColorMatrix != nullptr);
+    const uint64_t warm[9] = {
+        1ull << 32, 0, 0,
+        0, uint64_t(0.9 * double(1ull << 32)), 0,
+        0, 0, uint64_t(0.7 * double(1ull << 32)),
+    };
+    assert(ops->setColorMatrix(ops->context, warm, 0u, 0u));
+    assert(mock.mdp[native_dpu_pcc::dsppPccBase(0u) + native_dpu_pcc::kPccOpModeOff] == 1u);
+    assert(mock.mdp[native_dpu_pcc::dsppPccBase(1u) + native_dpu_pcc::kPccOpModeOff] == 1u);
+    assert(mock.mdp[native_dpu_pcc::ctlDsppFlushOff(native_dpu_pcc::kCtl0Base, 0u)] == native_dpu_pcc::kCtlDsppPccFlushBit);
+    assert(mock.mdp[native_dpu_pcc::ctlDsppFlushOff(native_dpu_pcc::kCtl0Base, 1u)] == native_dpu_pcc::kCtlDsppPccFlushBit);
+    assert((mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] & native_dpu_pcc::kCtlFlushDsppBit) != 0u);
+    const uint64_t unity[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+    assert(ops->setColorMatrix(ops->context, unity, 0u, 0u));
+    assert(mock.mdp[native_dpu_pcc::dsppPccBase(0u) + native_dpu_pcc::kPccOpModeOff] == 0u);
+    assert(mock.mdp[native_dpu_pcc::dsppPccBase(1u) + native_dpu_pcc::kPccOpModeOff] == 0u);
+
     assert(ops->blank(ops->context, true));
     assert(!ops->scanoutBusy(ops->context, vid.surface.first));
     ops->stop(ops->context);
     assert(!gDpu9.started);
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, UBWC4 HBB, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
+    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, UBWC4 HBB, multi-layer, fast-flip, NV12+QSEED4, VFP DCS, DSPP PCC)\n");
     return 0;
 }

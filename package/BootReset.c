@@ -2,6 +2,7 @@
 // Board power transitions and opt-in reset diagnostics. Normal macOS shutdown
 // uses the platform callback; BootLog arguments control diagnostic reset paths.
 #include <kern/thread.h>
+#include <mach/vm_param.h>
 #include <machine/machine_routines.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
@@ -9,9 +10,14 @@
 #include <kern/sched.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
+#include "BabylonBootGuard.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "BootPower.h"
 #endif
+
+#define BR_DC __attribute__((section("__DATA_CONST,__const")))
+extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
+static void babylon_boot_guard_start(void);
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
@@ -56,26 +62,46 @@ void boot_reset_install_platform(void) {
       platform_halt_restart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   IOLog("[power] platform handler %s off=%d reset=%d\n",
         installed ? "installed" : "retained", platform_off_available, platform_reset_available);
+  babylon_boot_guard_start();
 }
 #endif
 
 // ml_io_map hands out permanent mappings (io_submap, KMA_PERMANENT) that ml_io_unmap cannot free: its kmem_free on kernel_map panics with the
 // map lock held (int-105 hung launchd that way). Mappings that are unmapped again must be unmappable ones (flags 7 = VM_WIMG_IO).
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
-static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile uint32_t *)ml_io_map_unmappable((vm_offset_t)phys, (vm_size_t)size, 7);}
+struct io_win {
+  vm_offset_t raw;
+  vm_size_t len;
+};
+static volatile uint32_t *map_win(struct io_win *w, uint64_t phys, uint64_t size) {
+  const uint64_t mask = (uint64_t)PAGE_SIZE - 1u;
+  const uint64_t off = phys & mask;
+  const vm_offset_t base = (vm_offset_t)(phys - off);
+  const vm_size_t len = (vm_size_t)((off + size + mask) & ~mask);
+  const vm_offset_t raw = ml_io_map_unmappable(base, len, 7);
+  if (!raw) return NULL;
+  w->raw = raw;
+  w->len = len;
+  return (volatile uint32_t *)(raw + (vm_offset_t)off);
+}
+static void unmap_win(struct io_win *w) {
+  if (w->raw) ml_io_unmap(w->raw, w->len);
+  w->raw = 0;
+  w->len = 0;
+}
 
 struct reset_maps {
   struct br_arbiter a;
   struct br_found f;
   volatile uint32_t *obs, *chn;
-  uint64_t obs_size, chn_size;
+  struct io_win core_w, cnfg_w, obs_w, chn_w;
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
-  if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
-  if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
+  unmap_win(&m->core_w);
+  unmap_win(&m->cnfg_w);
+  unmap_win(&m->obs_w);
+  unmap_win(&m->chn_w);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
@@ -83,17 +109,15 @@ static int open_maps(struct reset_maps *m, int want_write) {
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
-  m->a.core = map(SpmiCore, SpmiCoreSize);
-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
+  m->a.core = map_win(&m->core_w, SpmiCore, SpmiCoreSize);
+  m->a.cnfg = map_win(&m->cnfg_w, SpmiCnfg, SpmiCnfgSize);
   if (!m->a.core || !m->a.cnfg) return 1;
   m->find = br_find(&m->a, &m->f);
   if (m->find) return 2;
-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
-  m->obs = map(SpmiObsrvr, m->obs_size);
+  m->obs = map_win(&m->obs_w, SpmiObsrvr, (uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1));
   if (!m->obs) return 3;
   if (want_write) {
-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
-    m->chn = map(SpmiChnls, m->chn_size);
+    m->chn = map_win(&m->chn_w, SpmiChnls, (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1));
     if (!m->chn) return 4;
   }
   return 0;
@@ -235,4 +259,183 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   if (rc) return 10 + rc;
   psci(PsciSystemReset, 0);
   return 99;   // SYSTEM_RESET returned
+}
+
+static int sdam_read_range(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t base, uint8_t *buf, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) {
+    if (br_read8(obs, a, apid, (uint8_t)(base + i), &buf[i])) return -1;
+  }
+  return 0;
+}
+
+static int sdam_write_verify_range(volatile uint32_t *obs, volatile uint32_t *chn, const struct br_arbiter *a,
+                                   int apid, uint8_t base, const uint8_t *buf, unsigned n) {
+  for (unsigned i = 0; i < n; ++i) {
+    if (br_write8(chn, apid, (uint8_t)(base + i), buf[i])) return -1;
+  }
+  for (unsigned i = 0; i < n; ++i) {
+    uint8_t rb = 0;
+    if (br_read8(obs, a, apid, (uint8_t)(base + i), &rb) || rb != buf[i]) return -2;
+  }
+  return 0;
+}
+
+static int sdam_write_verify_byte(volatile uint32_t *obs, volatile uint32_t *chn, const struct br_arbiter *a,
+                                  int apid, uint8_t cell, uint8_t val) {
+  if (br_write8(chn, apid, cell, val)) return -1;
+  uint8_t rb = 0;
+  if (br_read8(obs, a, apid, cell, &rb) || rb != val) return -2;
+  return 0;
+}
+
+size_t babylon_reboot_format_status(char *out, size_t cap) {
+  struct reset_maps m;
+  uint8_t c48 = 0xff, c49 = 0xff;
+  const int open_rc = open_maps(&m, 0);
+  int ok = 0;
+  if (!open_rc) {
+    if (!br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, &c48) &&
+        !br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_BOOTFLAG_CELL, &c49) &&
+        m.f.owner == m.a.ee) {
+      ok = 1;
+    }
+  }
+  unmap_all(&m);
+  static const char kFmt[] BR_DC = "ready=%d targets=hyperos,macos,fastboot sdam48=0x%02x sdam49=0x%02x";
+  const int n = snprintf(out, cap, kFmt, ok, (unsigned)c48, (unsigned)c49);
+  if (n < 0) { if (cap) out[0] = '\0'; return 0; }
+  return ((size_t)n >= cap) ? (cap - 1) : (size_t)n;
+}
+
+int babylon_reboot_target(const char *target_str) {
+  const int target = babylon_reboot_parse_target(target_str);
+  if (target == BABYLON_REBOOT_INVALID) return 22; /* EINVAL */
+  struct reset_maps m;
+  const int open_rc = open_maps(&m, 1);
+  if (open_rc) { unmap_all(&m); return 19; /* ENODEV */ }
+  if (m.f.owner != m.a.ee) { unmap_all(&m); return 1; /* EPERM */ }
+
+  if (target == BABYLON_REBOOT_FASTBOOT) {
+    uint8_t before = 0, after = 0;
+    const int rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
+    unmap_all(&m);
+    if (rc) return 5; /* EIO */
+    IOSleep(100);
+    psci(PsciSystemReset, 0);
+    return 5;
+  }
+
+  uint8_t before49 = 0, next49 = 0, before48 = 0;
+  if (br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_BOOTFLAG_CELL, &before49) ||
+      br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, &before48)) {
+    unmap_all(&m);
+    return 5; /* EIO */
+  }
+  if (babylon_bootflag_next(before49, target, &next49) != BABYLON_BG_OK) {
+    unmap_all(&m);
+    return 1; /* EPERM: foreign byte in SDAM 0x49 */
+  }
+  const uint8_t next48 = babylon_reboot_cell_clear(before48);
+  if (sdam_write_verify_byte(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_BOOTFLAG_CELL, next49) ||
+      sdam_write_verify_byte(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, next48)) {
+    unmap_all(&m);
+    return 5; /* EIO */
+  }
+  unmap_all(&m);
+  IOSleep(100);
+  psci(PsciSystemReset, 0);
+  return 5;
+}
+
+static volatile uint32_t g_bg_enabled, g_bg_state, g_bg_fails, g_bg_foreign, g_bg_elapsed, g_bg_disarmed;
+
+static void babylon_bg_write_state(uint8_t state, uint8_t fails, int fallback_hyperos) {
+  struct reset_maps m;
+  if (open_maps(&m, 1) || m.f.owner != m.a.ee) { unmap_all(&m); return; }
+  uint8_t cur[4] = {0, 0, 0, 0};
+  if (sdam_read_range(m.obs, &m.a, m.f.apid, BABYLON_SDAM_BOOTGUARD_BASE, cur, 4) == 0) {
+    BabylonBootGuardRecord rec;
+    babylon_bg_decode(cur, &rec);
+    if (!rec.foreign) {
+      uint8_t next[4];
+      babylon_bg_encode(state, fails, next);
+      (void)sdam_write_verify_range(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_BOOTGUARD_BASE, next, 4);
+    }
+  }
+  if (fallback_hyperos) {
+    uint8_t b49 = 0, n49 = 0, b48 = 0;
+    if (!br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_BOOTFLAG_CELL, &b49) &&
+        !br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, &b48) &&
+        babylon_bootflag_next(b49, BABYLON_REBOOT_HYPEROS, &n49) == BABYLON_BG_OK) {
+      (void)sdam_write_verify_byte(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_BOOTFLAG_CELL, n49);
+      (void)sdam_write_verify_byte(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, babylon_reboot_cell_clear(b48));
+    }
+  }
+  unmap_all(&m);
+}
+
+static void babylon_bg_thread(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  BabylonBootGuardWatchdog w;
+  babylon_bg_watchdog_init(&w);
+  for (;;) {
+    IOSleep(BABYLON_BG_TICK_S * 1000);
+    const uint32_t xfers = (&native_legacy_transfer_calls) ? native_legacy_transfer_calls : 0u;
+    const int step = babylon_bg_watchdog_step(&w, BABYLON_BG_TICK_S, xfers);
+    g_bg_elapsed = w.elapsed_s;
+    if (step == 1) {
+      babylon_bg_write_state(BABYLON_BG_STATE_DISARMED, 0u, 0);
+      g_bg_state = BABYLON_BG_STATE_DISARMED;
+      g_bg_fails = 0u;
+      g_bg_disarmed = 1u;
+      thread_terminate(current_thread());
+      return;
+    }
+    if (step == 2) {
+      const uint8_t fails = (uint8_t)(g_bg_fails < BABYLON_BG_MAX_FAILS ? g_bg_fails : BABYLON_BG_MAX_FAILS);
+      g_bg_state = BABYLON_BG_STATE_TRIPPED;
+      babylon_bg_write_state(BABYLON_BG_STATE_TRIPPED, fails, fails >= BABYLON_BG_FALLBACK_FAILS);
+      IOSleep(100);
+      psci(PsciSystemReset, 0);
+      thread_terminate(current_thread());
+      return;
+    }
+  }
+}
+
+static void babylon_boot_guard_start(void) {
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("babylon-bootguard", &enabled, sizeof enabled) || enabled != 1) return;
+  g_bg_enabled = 1u;
+  struct reset_maps m;
+  if (open_maps(&m, 1) || m.f.owner != m.a.ee) { unmap_all(&m); return; }
+  uint8_t raw[4] = {0, 0, 0, 0}, armed[4] = {0, 0, 0, 0};
+  BabylonBootGuardRecord rec;
+  if (sdam_read_range(m.obs, &m.a, m.f.apid, BABYLON_SDAM_BOOTGUARD_BASE, raw, 4) != 0) {
+    unmap_all(&m);
+    return;
+  }
+  if (babylon_bg_arm_record(raw, armed, &rec) == BABYLON_BG_ERR_FOREIGN) {
+    g_bg_foreign = 1u;
+    unmap_all(&m);
+    return;
+  }
+  if (sdam_write_verify_range(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_BOOTGUARD_BASE, armed, 4) != 0) {
+    unmap_all(&m);
+    return;
+  }
+  unmap_all(&m);
+  g_bg_state = rec.state;
+  g_bg_fails = rec.fail_count;
+  thread_t th = NULL;
+  if (kernel_thread_start(babylon_bg_thread, NULL, &th) == KERN_SUCCESS) thread_deallocate(th);
+}
+
+size_t babylon_boot_guard_format_status(char *out, size_t cap) {
+  static const char kFmt[] BR_DC = "enabled=%u state=%u fails=%u foreign=%u elapsed_s=%u disarmed=%u";
+  const int n = snprintf(out, cap, kFmt,
+                         (unsigned)g_bg_enabled, (unsigned)g_bg_state, (unsigned)g_bg_fails,
+                         (unsigned)g_bg_foreign, (unsigned)g_bg_elapsed, (unsigned)g_bg_disarmed);
+  if (n < 0) { if (cap) out[0] = '\0'; return 0; }
+  return ((size_t)n >= cap) ? (cap - 1) : (size_t)n;
 }

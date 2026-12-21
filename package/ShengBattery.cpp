@@ -43,6 +43,7 @@ extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import)
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
+extern "C" int babylon_usb_otg_is_active(void) __attribute__((weak_import));
 // The USB-C owner (32779) shares this channel: QcomDwc3 asks what is on the cable over UCSI.
 extern "C" uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
@@ -119,6 +120,7 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
+    uint32_t pdIclMax = SHENG_BATTMGR_PD_ICL_MAX_UA;
     ShengAdspChannel *channel = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
     uint8_t ucsiOut[kMessage];
@@ -262,7 +264,7 @@ class ShengBattery : public IOPMPowerSource {
         if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0 || penPower.in_flight) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
-        if (!n) {
+        if (!n && !(babylon_usb_otg_is_active && babylon_usb_otg_is_active())) {
             if (auth.state == ChargeHostRole) {
                 auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
                 if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
@@ -582,6 +584,7 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
+                self->bm.pd_icl_max_ua = self->pdIclMax;
                 self->wasUp = false;
                 pen_power_invalidate(&self->penPower); if (self->penEnabled) self->publishPen();
             }
@@ -611,7 +614,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
-                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit; self->bm.pd_icl_max_ua = self->pdIclMax;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 pen_power_invalidate(&self->penPower); if (self->penEnabled) self->publishPen();
@@ -620,8 +623,7 @@ class ShengBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             if (self->wasUp) {
-                if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
-                    self->auth.due_ms = chargeNowMs();
+                sheng_charge_auth_wake(&self->auth, chargeNowMs());
                 self->syncChargeLimit();
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->observeCable();
@@ -726,6 +728,10 @@ public:
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
+        uint32_t pdMa = 0;
+        if (PE_parse_boot_argn("usb-pd-icl-ma", &pdMa, sizeof pdMa))
+            bm.pd_icl_max_ua = pdMa > 3000 ? SHENG_BATTMGR_PD_ICL_MAX_UA : pdMa * 1000u;
+        pdIclMax = bm.pd_icl_max_ua;
         uint32_t delay = 0;
         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
         loop = IOWorkLoop::workLoop();

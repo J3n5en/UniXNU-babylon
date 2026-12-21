@@ -20,10 +20,13 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_outer_touch_allocate(void) __attribute__((weak_import));
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" IOService *native_hid_pen_allocate(void);
 extern "C" IOService *native_hid_pen_pointer_allocate(void);
+extern "C" void babylon_als_static_init(void) __asm__("__GLOBAL__sub_I_BabylonAlsService.cpp");
+extern "C" IOService *babylon_als_service_allocate(void);
 #endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -129,8 +132,8 @@ static bool hasDigitizerPair(IORegistryEntry *driver) {
     OSSafeReleaseNULL(pageValue);
     return paired;
 }
-static void publishDigitizer(IORegistryEntry *driver) {
-    driver->setProperty("Built-In",kOSBooleanTrue);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
+static void publishDigitizer(IORegistryEntry *driver,bool builtIn) {
+    driver->setProperty("Built-In",builtIn?kOSBooleanTrue:kOSBooleanFalse);driver->setProperty("DisplayIntegrated",kOSBooleanTrue);
     // backboardd (-[BKHIDDirectTouchEventProcessor processEvent:sender:dispatcher:], decoded from the target) drops a
     // digitizer event unless the sending service has PrimaryUsagePage 0x0D and PrimaryUsage 1, 4 or 0x20
     // ("ignoring digitizer event ... from unsupported service"). The combined device lists its keyboard collection
@@ -140,7 +143,7 @@ static void publishDigitizer(IORegistryEntry *driver) {
     // backboardd's digitizer filter is {DeviceUsagePage, DeviceUsage, Built-In}; make the flag visible on the
     // interface (the event service's provider) as well, not only on the device two levels down.
     if(IORegistryEntry *interface=driver->getParentEntry(gIOServicePlane)) {
-        interface->setProperty("Built-In",kOSBooleanTrue);interface->setProperty("DisplayIntegrated",kOSBooleanTrue);
+        interface->setProperty("Built-In",builtIn?kOSBooleanTrue:kOSBooleanFalse);interface->setProperty("DisplayIntegrated",kOSBooleanTrue);
         interface->setProperty("PrimaryUsagePage",(unsigned long long)0x0d,32);interface->setProperty("PrimaryUsage",(unsigned long long)4,32);
     }
 }
@@ -152,8 +155,10 @@ static void digitizerPairGuard(void *context,wait_result_t) {
     unsigned stopAt=180000;
     for(unsigned ms=0;ms<stopAt;ms+=2) {
         if(IORegistryEntry *driver=findEventDriver(device,4)) {
-            if(device->getProperty("Built-In") && !hasDigitizerPair(driver)) {
-                publishDigitizer(driver);
+            const bool integrated=(device->getProperty("DisplayIntegrated")==kOSBooleanTrue);
+            const bool builtIn=(device->getProperty("Built-In")==kOSBooleanTrue);
+            if(integrated && !hasDigitizerPair(driver)) {
+                publishDigitizer(driver,builtIn);
                 IOLog("[hid] digitizer usage pair published at +%u ms\n",ms);
             }
             IOService *service=OSDynamicCast(IOService,driver);
@@ -173,9 +178,11 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
         // iPadOS 27: the event service is the kernel side of a DriverKit driver, which publishes its own usage pair (1,6) after it
         // starts, later than the first check here; a pair read back as anything but (0x0d,4) is therefore published again.
         static IORegistryEntry *publishedFor;
-        if(device->getProperty("Built-In") && (publishedFor!=driver || !hasDigitizerPair(driver))) {
+        const bool integrated=(device->getProperty("DisplayIntegrated")==kOSBooleanTrue);
+        const bool builtIn=(device->getProperty("Built-In")==kOSBooleanTrue);
+        if(integrated && (publishedFor!=driver || !hasDigitizerPair(driver))) {
             publishedFor=driver;
-            publishDigitizer(driver);
+            publishDigitizer(driver,builtIn);
         }
         // The Digitizer/DebugState dumps (appendProperty) are not read on hardware runs without a photograph and walk
         // driver-internal state from a foreign thread; only the cheap Built-In readback stays.
@@ -276,6 +283,21 @@ void native_hid_input_probe(void) {
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned secTouch=0;
+                    if(started && native_hid_outer_touch_allocate &&
+                       PE_parse_boot_argn("babylon-sec-touch",&secTouch,sizeof(secTouch)) && secTouch==1) {
+                        IOService *outerTouch=native_hid_outer_touch_allocate();
+                        bool otStarted=outerTouch && outerTouch->metaCast("IOHIDDevice") && outerTouch->init() &&
+                                       outerTouch->attach(resource) && outerTouch->start(resource);
+                        if(otStarted) {
+                            thread_t oGuard=nullptr;
+                            if(kernel_thread_start(digitizerPairGuard,outerTouch,&oGuard)==KERN_SUCCESS)thread_deallocate(oGuard);
+                        } else if(outerTouch) {
+                            outerTouch->detach(resource);OSSafeReleaseNULL(outerTouch);
+                        }
+                    }
+#endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                     unsigned pen = 0;
                     if (started && PE_parse_boot_argn("touch-pen", &pen, sizeof pen) && pen == 1) {
                         IOService *pointer=native_hid_pen_pointer_allocate();
@@ -309,6 +331,28 @@ void native_hid_input_probe(void) {
                 }
             }
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned trueTone = 0;
+        if (resource && native_hid_class_sizes[2] == 200 &&
+            PE_parse_boot_argn("babylon-truetone", &trueTone, sizeof(trueTone)) && trueTone == 1) {
+            void *alsHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (alsHandle) {
+                babylon_als_static_init();
+                const int alsMetaStatus = OSMetaClass::postModLoad(alsHandle);
+                if (!alsMetaStatus) {
+                    IOService *als = babylon_als_service_allocate();
+                    const bool alsAttached = als && als->metaCast("IOHIDEventService") && als->init() && als->attach(resource);
+                    if (!alsAttached || !als->start(resource)) {
+                        IOLog("babylon-als: Color-ALS service start failed (attached=%u)\n", alsAttached ? 1u : 0u);
+                        if (alsAttached) als->detach(resource);
+                        OSSafeReleaseNULL(als);
+                    }
+                } else {
+                    IOLog("babylon-als: postModLoad failed rc=%d\n", alsMetaStatus);
+                }
+            }
+        }
+#endif
         OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);
     }
     native_hid_stage=3;native_hid_checkpoint();

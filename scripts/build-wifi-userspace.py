@@ -109,6 +109,8 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root",
     "Umask": 0o77, "ProcessType": "Interactive"}
+if macos:
+    job["AssociatedBundleIdentifiers"] = ["org.unixnu.BabylonTouchControl"]
 # -s: warnings and errors go to syslog, so logd keeps them in its bounded store; no log file grows on Data.
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
 files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]

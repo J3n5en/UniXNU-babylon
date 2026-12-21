@@ -22,6 +22,8 @@ extern "C" {
 #define CS35_GLOBAL_SAMPLE_RATE 0x0002C0Cu
 #define CS35_FS_MON_0 0x0002D10u
 #define CS35_BST_IPK_CTL 0x0003808u
+#define CS35L41_BSTCVRT_COEFF 0x0003810u
+#define CS35L41_BSTCVRT_SLOPE_LBST 0x0003814u
 #define CS35_BST_RSVD_1 0x0003850u
 #define CS35_ASP_ENABLES1 0x0004800u
 #define CS35_ASP_CONTROL2 0x0004808u
@@ -40,6 +42,7 @@ extern "C" {
 #define CS35_IRQ1_MASK_1 0x0010110u
 #define CS35_IRQ1_MASK_2 0x0010114u
 #define CS35_IRQ1_MASK_3 0x0010118u
+#define CS35L41_IRQ1_MASK_4 0x001011Cu
 #define CS35_TEST_KEY 0x0000040u
 
 #define CS35_EINT2_PLL_LOCK 0x00000001u
@@ -64,6 +67,9 @@ unsigned cs35_stock_transport_program(Cs35Step *out, unsigned rx1, unsigned rx2,
 unsigned cs35_stock_amp_program(Cs35Step *, const Cs35StockAmp *);
 unsigned cs35_power_up_program(Cs35Step *out);
 unsigned cs35_power_down_program(Cs35Step *out);
+unsigned cs35l41_init_program(Cs35Step *out, unsigned slot);
+unsigned cs35l41_power_up_program(Cs35Step *out);
+unsigned cs35l41_power_down_program(Cs35Step *out);
 unsigned cs35_status_program(Cs35Step *out);
 /* The slot an amplifier plays (index 0-2 on SE5 = top right/high/left, 3-5 on SE0 = bottom). */
 static inline unsigned cs35_slot(unsigned amp) {return amp < 3 ? 0u : 1u;}

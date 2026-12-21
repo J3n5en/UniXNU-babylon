@@ -14,7 +14,7 @@ extern "C" {volatile int32_t native_backlight_stats[16];}
 
 extern "C" void sheng_backlight_probe(void) {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("backlight", &enabled, sizeof enabled) || enabled != 1 || native_backlight_stats[0]) return;
+    if (!PE_parse_boot_argn("backlight", &enabled, sizeof enabled) || (enabled != 1 && enabled != 2) || native_backlight_stats[0]) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_backlight_stats[9] = -12; native_backlight_stats[0] = -5; return;}
     native_backlight_static_init();

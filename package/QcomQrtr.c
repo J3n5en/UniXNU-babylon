@@ -7,7 +7,7 @@ static void put16(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 #define CTRL_BYTES 20u  /* command and four words */
-#define MAX_PACKET 512u
+#define MAX_PACKET QCOM_QRTR_MAX_PACKET
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
@@ -20,9 +20,9 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
 
 static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-    uint8_t packet[MAX_PACKET];
+    uint8_t *packet = q->tx_buf;
     const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
+    if (QCOM_QRTR_HEADER + padded > sizeof q->tx_buf) return -1;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -53,11 +53,29 @@ static void announce(QcomQrtr *q, unsigned i)
 
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context)
 {
-    if (q->local_count == QCOM_QRTR_MAX_LOCAL || port == QCOM_QRTR_PORT_CTRL) return -1;
+    if (!service || q->local_count == QCOM_QRTR_MAX_LOCAL || port == QCOM_QRTR_PORT_CTRL) return -1;
     const unsigned i = q->local_count++;
     q->local[i].service = service; q->local[i].instance = instance; q->local[i].port = port;
     q->local[i].receive = receive; q->local[i].context = context;
     if (q->hello_received) announce(q, i);
+    return 0;
+}
+
+int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context)
+{
+    if (!port || port == QCOM_QRTR_PORT_CTRL || !receive) return -1;
+    for (uint32_t i = 0; i < q->local_count; ++i) {
+        if (q->local[i].port == port) {
+            if (q->local[i].service) return -1;
+            q->local[i].receive = receive;
+            q->local[i].context = context;
+            return 0;
+        }
+    }
+    if (q->local_count == QCOM_QRTR_MAX_LOCAL) return -1;
+    const unsigned i = q->local_count++;
+    q->local[i].service = 0; q->local[i].instance = 0; q->local[i].port = port;
+    q->local[i].receive = receive; q->local[i].context = context;
     return 0;
 }
 
@@ -102,9 +120,12 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
-            const uint32_t words[4] = {src_node, src_port, 0, 0};
-            if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
+        if (confirm) {  /* Qualcomm QRTR flow-control ack: src=(local_node, dst_port), dst=(src_node, src_port), payload={RESUME_TX, local_node, dst_port, 0, 0} */
+            uint8_t pkt[CTRL_BYTES] = {0};
+            put32(pkt, QCOM_QRTR_RESUME_TX);
+            put32(pkt + 4, q->local_node);
+            put32(pkt + 8, dst_port);
+            if (!emit(q, QCOM_QRTR_RESUME_TX, dst_port, src_node, src_port, pkt, sizeof pkt)) q->resumes_sent++;
         }
         return 0;
     }
@@ -115,7 +136,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         q->remote_node = src_node;
         if (!q->hello_sent) qcom_qrtr_start(q);
         q->hello_received = 1;
-        for (unsigned i = 0; i < q->local_count; ++i) announce(q, i);
+        for (unsigned i = 0; i < q->local_count; ++i) if (q->local[i].service) announce(q, i);
         break;
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:

@@ -13,10 +13,10 @@
 #include <stdint.h>
 
 #define SHENG_SLEEP_GPIO_COUNT 210u
-#define SHENG_SLEEP_LID_GPIO 171u
-// gpio-reserved-ranges = <36 4> (sm8550-xiaomi-sheng.dts): secure pins, where any access aborts.
-#define SHENG_SLEEP_RESERVED_FIRST 36u
-#define SHENG_SLEEP_RESERVED_COUNT 4u
+// babylon (Xiaomi MIX Fold 3): fold hall sensor on TLMM GPIO 17 (active low), TZ-reserved GPIOs 32..39.
+#define SHENG_SLEEP_LID_GPIO 17u
+#define SHENG_SLEEP_RESERVED_FIRST 32u
+#define SHENG_SLEEP_RESERVED_COUNT 8u
 #define SHENG_SLEEP_LID_INTID (32u + 208u)
 #define SHENG_SLEEP_POWER_INTID (32u + 481u)
 // INTR_CFG: bit 0 enable, 1 polarity, 3:2 detection (0 level, 1 rising, 2 falling, 3 both); bit 4 raw status and 7:5 target untouched.

@@ -137,6 +137,71 @@ unsigned cs35_power_down_program(Cs35Step *out)
     return p.n;
 }
 
+/* babylon (Xiaomi MIX Fold 3): 2x CS35L41 on QUP1 SE5 (0x40 Left/Top, 0x42 Right/Bottom),
+ * Secondary MI2S 16-bit 48 kHz I2S slave (1.536 MHz BCLK), boost 1000 nH / 15 uF / 4000 mA.
+ * Values verified against mainline Linux sound/soc/codecs/cs35l41-lib.c & cs35l41.c. */
+unsigned cs35l41_init_program(Cs35Step *out, unsigned slot)
+{
+    P p = {out, 0};
+    r(&p, CS35_DEVID);
+    r(&p, CS35_REVID);
+    w(&p, CS35_IRQ1_MASK_1, 0xffffffffu);
+    w(&p, CS35_IRQ1_MASK_2, 0xffffffffu);
+    w(&p, CS35_IRQ1_MASK_3, 0xffffffffu);
+    w(&p, CS35L41_IRQ1_MASK_4, 0xffffffffu);
+    /* Boost: 1.0 uH (idx 0), 15 uF (range 0 -> K1=0x24, K2=0x24, slope=0x75), ipk=4000 mA (0x40). */
+    u(&p, CS35L41_BSTCVRT_COEFF, 0xffffu, 0x2424u);
+    u(&p, CS35L41_BSTCVRT_SLOPE_LBST, 0xff03u, 0x75u << 8);
+    u(&p, CS35_BST_IPK_CTL, 0x7fu, (4000u - 1600u) / 50u + 0x10u);
+    u(&p, CS35_BLOCK_ENABLES, 0x30u, 0x20u); /* Class-H internal boost (BST_EN = 2) */
+    u(&p, CS35_ASP_CONTROL3, 0x3u, 0x3u);    /* asp-sdout-hiz = 3 */
+    /* I2S slave, 16-bit slots and words, 48 kHz, 1.536 MHz BCLK (PLL code 0x1b, FS_MON 52/84). */
+    u(&p, CS35_ASP_CONTROL2, 0xff000000u | 0x700u | 0x40u | 0x10u | 0x4u | 0x1u, 16u << 24 | 2u << 8);
+    u(&p, CS35_ASP_DATA_CONTROL5, 0x3fu, 16u);
+    u(&p, CS35_GLOBAL_SAMPLE_RATE, 0x1fu, 0x03u);
+    u(&p, CS35_REFCLK_INPUT, 0x800u, 0x800u);
+    u(&p, CS35_REFCLK_INPUT, 0x7e0u, 0x1bu << 5);
+    u(&p, CS35_REFCLK_INPUT, 0x10u, 0);
+    u(&p, CS35_REFCLK_INPUT, 0x7u, 0);
+    u(&p, CS35_REFCLK_INPUT, 0x800u, 0);
+    u(&p, CS35_REFCLK_INPUT, 0x10u, 0x10u);
+    w(&p, CS35_FS_MON_0, 52u | (84u << 12));
+    u(&p, CS35_DACPCM1_INPUT, 0x3fu, 0x08u); /* ASPRX1 */
+    u(&p, CS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
+    u(&p, CS35_AMP_GAIN, 0x3e0u, CS35_GAIN_DB << 5);
+    u(&p, CS35_AMP_CTRL, 0x7u, 4u);
+    return p.n;
+}
+
+unsigned cs35l41_power_up_program(Cs35Step *out)
+{
+    P p = {out, 0};
+    u(&p, CS35_ASP_ENABLES1, 1u << 16, 1u << 16);
+    w(&p, CS35_TEST_KEY, 0x55u);
+    w(&p, CS35_TEST_KEY, 0xaau);
+    w(&p, 0x2084u, 0x002f1aa0u);
+    w(&p, CS35_TEST_KEY, 0xccu);
+    w(&p, CS35_TEST_KEY, 0x33u);
+    u(&p, CS35_BLOCK_ENABLES, 0x31u, 0x21u); /* BST_EN = 2 | AMP_EN = 1 */
+    w(&p, CS35_GLOBAL_ENABLES, 1u);
+    return p.n;
+}
+
+unsigned cs35l41_power_down_program(Cs35Step *out)
+{
+    P p = {out, 0};
+    w(&p, CS35_GLOBAL_ENABLES, 0);
+    d(&p, 3);
+    w(&p, CS35_TEST_KEY, 0x55u);
+    w(&p, CS35_TEST_KEY, 0xaau);
+    w(&p, 0x2084u, 0x002f1aa3u);
+    w(&p, CS35_TEST_KEY, 0xccu);
+    w(&p, CS35_TEST_KEY, 0x33u);
+    u(&p, CS35_BLOCK_ENABLES, 1u, 0);
+    u(&p, CS35_ASP_ENABLES1, 1u << 16, 0);
+    return p.n;
+}
+
 unsigned cs35_status_program(Cs35Step *out)
 {
     P p = {out, 0};

@@ -28,8 +28,10 @@ static const uint8_t adapter_key[32] = {
 struct firmware {
     uint8_t gauge_challenge[2][32], adapter_challenge[16];
     uint32_t gauges, verified, pd_verified, vdm;
-    int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid;
+    int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, host_role_fail, require_host_for_svid, stall_vdm5;
     unsigned step, first_pdo2_step, first_host_step, first_svid_step;
+    unsigned verified_writes, comp_writes, pd_mark_writes;
+    uint64_t vdm4_match_ms, vdm5_write_ms, vdm5_match_ms, digest_read_ms;
 };
 static unsigned answer(struct firmware *f, const uint8_t *request, unsigned bytes, uint8_t *reply) {
     const uint32_t opcode=word(request+8), property=word(request+(bytes==24?16:12));
@@ -38,16 +40,17 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
         if (property==1) memcpy(f->gauge_challenge[request[48]],request+16,32);
         else if (property==3 || property==0xa5) f->gauges|=property==3?1:2;
         else if (property>=0x0d && property<=0x11) {
-            f->vdm=property-0x0c;
+            if (!(f->stall_vdm5 && property==0x11)) f->vdm=property-0x0c;
             if (property==0x10) {
                 const uint8_t seed_wire[16]={0x05,0x77,0xe9,0xd6,0xf4,0xf5,0xc7,0x06,0x00,0x40,0x7a,0xdf,0xb8,0x67,0x74,0x8c};
                 require(!memcmp(request+16,seed_wire,16),"MiPPS session seed word order differs from Linux");
             }
             if (property==0x11)
                 for (unsigned i=0;i<16;i++) f->adapter_challenge[i]=request[16+(i&~3u)+3-(i&3u)];
-        } else if (property==0x12) f->verified=word(request+20);
+        } else if (property==0x12) {f->verified=word(request+20); f->verified_writes++;}
+        else if (property==0x13) f->comp_writes++;
         else if (property==0x14) f->vdm=8;
-        else if (property==0x18) f->pd_verified=word(request+20);
+        else if (property==0x18) {f->pd_verified=word(request+20); f->pd_mark_writes++;}
         return 24;
     }
     if (property==1) {
@@ -84,23 +87,35 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
         uint8_t request[52], reply[52];
         if (a->state==ChargeHostRole) {
             if (!f->first_host_step) f->first_host_step=++f->step;
-            a->host_ready=1; f->host_role_seen=1;
+            if (f->host_role_fail) {
+                a->host_ready=-95;
+            } else {
+                a->host_ready=1; f->host_role_seen=1;
+            }
         }
         if (now<a->due_ms) now=a->due_ms;
         unsigned bytes=sheng_charge_auth_next(a,now,request);
         if (!bytes) {now++; continue;}
+        if (a->opcode==0x51 && a->property==0x11) f->vdm5_write_ms=now;
+        if (a->opcode==0x50 && a->property==0x11) f->digest_read_ms=now;
         unsigned n=answer(f,request,bytes,reply);
+        if (a->opcode==0x50 && a->property==0x1a) {
+            const uint32_t v=word(reply+16);
+            if (v==4 && !f->vdm4_match_ms) f->vdm4_match_ms=now;
+            if (v==5 && !f->vdm5_match_ms) f->vdm5_match_ms=now;
+        }
         if (guard==1) {
-            store(reply+12,0xa5);
+            const uint32_t orig_prop=word(reply+12);
+            store(reply+12,orig_prop==3?0xa5:3);
             require(!sheng_charge_auth_receive(a,reply,n,now) && a->pending,"Unrelated GLINK answer consumed the authentication request");
-            store(reply+12,3);
+            store(reply+12,orig_prop);
         }
         require(sheng_charge_auth_receive(a,reply,n,now),"Authentication reply was not accepted");
     }
     require(guard<500 && f->gauges==3,"Fuel-gauge authentication did not complete");
-    require(f->pd_verified==(uint32_t)(!f->corrupt && !f->non_xiaomi) && f->verified==f->pd_verified,
+    require(f->pd_verified==(uint32_t)(!f->corrupt && !f->non_xiaomi && !f->stall_vdm5) && f->verified==f->pd_verified,
             "Adapter authentication published an incorrect verification result");
-    require(a->state==(uint32_t)(f->corrupt?ChargeFailed:ChargeDone),"Authentication did not reach its expected final state");
+    require(a->state==(uint32_t)((f->corrupt || f->stall_vdm5)?ChargeFailed:ChargeDone),"Authentication did not reach its expected final state");
     *time=now;
 }
 static void run(struct firmware *f) {
@@ -196,15 +211,64 @@ static void delayed_svid_and_throttle(void) {
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     complete(&a,&no_pdo2,&now);
-    require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
+    require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==SHENG_CHARGE_PDO2_MAX_RETRIES && a.state==ChargeDone,
             "Zero PDO2 partner unexpectedly requested host role or failed to converge");
-    // Permanent SVID==0 after host role must stop cleanly after 5 bounded retries.
+    // Permanent SVID==0 after host role must stop cleanly after bounded retries.
     struct firmware no_svid={.svid_zeros=100, .non_xiaomi=1};
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     complete(&a,&no_svid,&now);
-    require(no_svid.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
-            "Permanent SVID=0 did not stop cleanly after 5 retries");
+    require(no_svid.host_role_seen && !a.adapter_verified && a.retries==SHENG_CHARGE_SVID_MAX_RETRIES && a.state==ChargeDone,
+            "Permanent SVID=0 did not stop cleanly after bounded retries");
+    // Cold-plug late PDO2 (12 zero polls = 6 s) + late SVID (8 zero polls = 4 s) must now authenticate!
+    struct firmware cold_plug={.pdo2_zeros=12, .svid_zeros=8, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,8,0);
+    now=0;
+    complete(&a,&cold_plug,&now);
+    require(cold_plug.host_role_seen && a.adapter_verified==1 && a.retries==20 && a.state==ChargeDone,
+            "Extended cold-plug PDO2/SVID retry window failed to authenticate Xiaomi PD charger");
+    // Wake while online && !adapter_verified re-runs adapter auth cleanly without resetting gauge verification.
+    struct firmware wake_recover={.pdo2_zeros=100, .non_xiaomi=1, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
+    now=0;
+    complete(&a,&wake_recover,&now);
+    require(a.gauge_verified==3 && a.adapter_verified==0 && a.state==ChargeDone,
+            "Initial unverified PD state unexpected before wake");
+    wake_recover.non_xiaomi=0; wake_recover.pdo2_zeros=0; wake_recover.svid_zeros=0;
+    sheng_charge_auth_wake(&a, now+1000);
+    require(a.state==ChargeAdapterCheck && !(a.diagnostic_valid & (1u << ChargePdo2)) && a.due_ms==now+1200,
+            "Wake did not restart ChargeAdapterCheck for unverified online PD");
+    complete(&a,&wake_recover,&now);
+    require(a.adapter_verified==1 && wake_recover.pd_verified==1 && a.state==ChargeDone,
+            "Post-wake adapter re-authentication did not verify Xiaomi PD charger");
+    // Wake while already verified only refreshes diagnostics without redoing full VDM handshake.
+    sheng_charge_auth_wake(&a, now+500);
+    require(a.state==ChargeDone && a.due_ms==now+500,
+            "Wake on already-verified adapter unexpectedly restarted auth");
+    require(sheng_charge_auth_next(&a, now+500, request)==24 && a.state==ChargeDiagnostics,
+            "Wake on verified adapter did not refresh diagnostics");
+    // (a) Xiaomi 67W charger rejecting DR_Swap (-95) with SVID=0x2717: must degrade to SVID discovery,
+    // honor 500 ms post-match settle for VDM 4->5 and 5->digest, and complete Mi-PPS auth.
+    struct firmware xiaomi_67w={.gauges=3, .host_role_fail=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,8,0);
+    now=0;
+    complete(&a,&xiaomi_67w,&now);
+    require(!xiaomi_67w.host_role_seen && xiaomi_67w.first_host_step>0 &&
+            xiaomi_67w.first_svid_step>xiaomi_67w.first_host_step &&
+            xiaomi_67w.vdm4_match_ms>0 && xiaomi_67w.vdm5_write_ms>=xiaomi_67w.vdm4_match_ms+500 &&
+            xiaomi_67w.vdm5_match_ms>0 && xiaomi_67w.digest_read_ms>=xiaomi_67w.vdm5_match_ms+500 &&
+            a.adapter_verified==1 && xiaomi_67w.pd_verified==1 && a.result==0 && a.state==ChargeDone,
+            "Xiaomi 67W DR_Swap (-95) degraded auth or 500 ms post-match settle failed");
+    // (b) VDM cmd 5 timeout (VdmState stays at 4): must record last_result=0x154, result=-60,
+    // and execute clean closeout 0x12=0 -> 0x13=0 -> 0x18=0 so ADSP charge pump stays intact.
+    struct firmware vdm5_stall={.gauges=3, .host_role_fail=1, .stall_vdm5=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,8,0);
+    now=0;
+    complete(&a,&vdm5_stall,&now);
+    require(vdm5_stall.verified_writes==1 && vdm5_stall.comp_writes==1 && vdm5_stall.pd_mark_writes==1 &&
+            vdm5_stall.verified==0 && vdm5_stall.pd_verified==0 && a.adapter_verified==0 &&
+            a.result==-60 && a.last_result==(int32_t)(0x100u | (5u << 4) | 4u) && a.state==ChargeFailed,
+            "VDM cmd 5 timeout did not perform 0x12/0x13/0x18 closeout or preserve VdmState diagnostic");
 }
 int main(void) {
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};

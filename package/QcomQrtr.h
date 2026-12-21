@@ -11,10 +11,11 @@ extern "C" {
 #endif
 
 #define QCOM_QRTR_HEADER 32u
+#define QCOM_QRTR_MAX_PACKET 4096u
 #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
-#define QCOM_QRTR_MAX_LOCAL 4u
-#define QCOM_QRTR_MAX_REMOTE 32u
+#define QCOM_QRTR_MAX_LOCAL 8u
+#define QCOM_QRTR_MAX_REMOTE 64u
 
 enum {
     QCOM_QRTR_DATA = 1, QCOM_QRTR_HELLO = 2, QCOM_QRTR_BYE = 3, QCOM_QRTR_NEW_SERVER = 4, QCOM_QRTR_DEL_SERVER = 5,
@@ -40,12 +41,16 @@ struct QcomQrtr {
     uint32_t remote_count;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
+    /* transmit assembly buffer kept off kernel stacks (0 ___chkstk_darwin) */
+    uint8_t tx_buf[QCOM_QRTR_MAX_PACKET];
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);
 /* Adds one of our services (instance as announced: version | instance << 8) on port; announced to the remote after its hello, or at
  * once when that has been. Returns 0, or -1 when full. */
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
+/* Binds a client-only local port (never announced with NEW_SERVER) to receive data packets. Returns 0, or -1 on error/full. */
+int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context);
 /* The link is up: says hello. */
 void qcom_qrtr_start(QcomQrtr *q);
 /* One received packet. Returns 0, or -1 when it was not a valid packet. */

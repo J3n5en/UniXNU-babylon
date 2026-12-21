@@ -3,8 +3,11 @@
  * domains (audio, charger, sensors) ask the application processor's locator which domains provide a service before they start; the
  * battery manager runs in the charger domain. Started with adsp=2. Everything runs in the DSP thread's callbacks: each packet is
  * handled at once and any answer is queued with sheng_adsp_send, so nothing here waits. */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "QcomQrtr.h"
 #include "ShengAdsp.h"
 
@@ -27,6 +30,39 @@ static const QcomPdDomain kDomains[] = {
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
+static IORecursiveLock *gQrtrLock;
+static volatile uint32_t gQrtrReady;
+
+typedef void (*ShengQrtrClientRx)(void *context, uint32_t src_node, uint32_t src_port,
+                                  const uint8_t *data, uint32_t length);
+typedef struct {
+    uint32_t port;
+    ShengQrtrClientRx rx;
+    void *context;
+} ShengQrtrClientSlot;
+
+static ShengQrtrClientSlot gClientSlots[QCOM_QRTR_MAX_LOCAL];
+static uint32_t gClientSlotCount;
+
+static IORecursiveLock *get_qrtr_lock(void)
+{
+    IORecursiveLock *lock = __atomic_load_n(&gQrtrLock, __ATOMIC_ACQUIRE);
+    while (!lock) {
+        IORecursiveLock *candidate = IORecursiveLockAlloc();
+        if (!candidate) {IOSleep(1); continue;}
+        if (__atomic_compare_exchange_n(&gQrtrLock, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) lock = candidate;
+        else IORecursiveLockFree(candidate);
+    }
+    return lock;
+}
+
+static void client_trampoline(void *context, QcomQrtr *q, uint32_t port, uint32_t node,
+                              uint32_t from_port, const uint8_t *data, uint32_t length)
+{
+    (void)q; (void)port;
+    ShengQrtrClientSlot *slot = (ShengQrtrClientSlot *)context;
+    if (slot && slot->rx) slot->rx(slot->context, node, from_port, data, length);
+}
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
 {
@@ -82,6 +118,8 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
 static void linkState(void *context, int up)
 {
     (void)context;
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
     if (up) {
         native_qrtr_stats[10]++;
         /* a fresh link: forget the old one's hello and services, keep ours */
@@ -95,20 +133,86 @@ static void linkState(void *context, int up)
         native_qrtr_stats[0] = 1;
     }
     counters();
+    IORecursiveLockUnlock(lock);
 }
 
 static void linkReceive(void *context, const uint8_t *data, uint32_t length)
 {
     (void)context;
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
     qcom_qrtr_receive(&gQrtr, data, length);
     counters();
+    IORecursiveLockUnlock(lock);
 }
 
 void sheng_qrtr_start(void)
 {
     static const ShengAdspClient client = {linkState, linkReceive};
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
-    gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
+    for (uint32_t i = 0; i < gClientSlotCount; ++i) {
+        qcom_qrtr_add_client(&gQrtr, gClientSlots[i].port, client_trampoline, &gClientSlots[i]);
+    }
+    __atomic_store_n(&gQrtrReady, 1u, __ATOMIC_RELEASE);
+    IORecursiveLockUnlock(lock);
+    gChannel = sheng_adsp_channel("IPCRTR", 4096, 8, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
+}
+
+int sheng_qrtr_bind_port(uint32_t port, ShengQrtrClientRx rx, void *context)
+{
+    if (!port || port == QCOM_QRTR_PORT_CTRL || !rx) return -1;
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
+    ShengQrtrClientSlot *slot = NULL;
+    for (uint32_t i = 0; i < gClientSlotCount; ++i) {
+        if (gClientSlots[i].port == port) {slot = &gClientSlots[i]; break;}
+    }
+    if (!slot) {
+        if (gClientSlotCount >= QCOM_QRTR_MAX_LOCAL) {
+            IORecursiveLockUnlock(lock);
+            return -1;
+        }
+        slot = &gClientSlots[gClientSlotCount++];
+        slot->port = port;
+    }
+    slot->rx = rx;
+    slot->context = context;
+    int rc = 0;
+    if (__atomic_load_n(&gQrtrReady, __ATOMIC_ACQUIRE)) {
+        rc = qcom_qrtr_add_client(&gQrtr, port, client_trampoline, slot);
+    }
+    IORecursiveLockUnlock(lock);
+    return rc;
+}
+
+int sheng_qrtr_send_data(uint32_t from_port, uint32_t dst_node, uint32_t dst_port,
+                         const uint8_t *data, uint32_t length)
+{
+    if (!__atomic_load_n(&gQrtrReady, __ATOMIC_ACQUIRE) || !gChannel || !data || !length) return -1;
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
+    const int rc = qcom_qrtr_send_data(&gQrtr, from_port, dst_node, dst_port, data, length);
+    counters();
+    IORecursiveLockUnlock(lock);
+    return rc;
+}
+
+int sheng_qrtr_find_service(uint32_t service, uint32_t *out_node, uint32_t *out_port,
+                            uint32_t *out_inst)
+{
+    if (!__atomic_load_n(&gQrtrReady, __ATOMIC_ACQUIRE)) return -1;
+    IORecursiveLock *lock = get_qrtr_lock();
+    IORecursiveLockLock(lock);
+    const int idx = qcom_qrtr_find_remote(&gQrtr, service);
+    if (idx >= 0) {
+        if (out_node) *out_node = gQrtr.remote[idx].node;
+        if (out_port) *out_port = gQrtr.remote[idx].port;
+        if (out_inst) *out_inst = gQrtr.remote[idx].instance;
+    }
+    IORecursiveLockUnlock(lock);
+    return idx >= 0 ? 0 : -1;
 }

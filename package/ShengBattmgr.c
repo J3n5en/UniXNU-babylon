@@ -75,6 +75,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->cursor = NO_CYCLE;
     b->last_timeout = -1;
     b->sdp_limit_ua = 900000;  /* a configured USB 3 port's 900 mA; the firmware's current limiting backs off if the port sags */
+    b->pd_icl_max_ua = SHENG_BATTMGR_PD_ICL_MAX_UA;
     b->limit_port = -1;
     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
     b->suspend_wanted = b->suspend_acked = b->suspend_in_flight = -1;
@@ -206,10 +207,24 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
 }
 
 /* The input current limit a port type gets from the host side: a standard port (SDP 1) the configured value, a charging downstream port
- * (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) are the firmware's own. */
+ * (CDP 3) its 1.5 A; standard unverified USB-PD (6..8) lifts ICL up to the negotiated port offer (clamped to pd_icl_max_ua <= 3 A) when
+ * ADSP left ICL artificially low, never fighting hardware bypass (XM_PROP_SMART_CHG), thermal throttling, or verified MiPPS charge pumps. */
 static uint32_t wanted_limit(const ShengBattmgr *b, int port)
 {
-    return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
+    if (port == 1) return b->sdp_limit_ua;
+    if (port == 3) return 1500000u;
+    if (port >= 6 && port <= 8 && b->pd_icl_max_ua > 0u) {
+        if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) return 0u;
+        if (b->charge_suspended_by_us || (b->charge_limit_pct > 0u && b->suspend_wanted == 1)) return 0u;
+        if (!((b->valid >> BmPdVerified) & 1u) || b->value[BmPdVerified] != 0) return 0u;
+        if (((b->valid >> BmThermalLevel) & 1u) && b->value[BmThermalLevel] > 0) return 0u;
+        if (!((b->valid >> BmUsbVoltage) & 1u) || b->value[BmUsbVoltage] < 4500000) return 0u;
+        if (!((b->valid >> BmUsbMax) & 1u) || b->value[BmUsbMax] < 1500000) return 0u;
+        const uint32_t cap = b->pd_icl_max_ua > SHENG_BATTMGR_PD_ICL_MAX_UA ? SHENG_BATTMGR_PD_ICL_MAX_UA : b->pd_icl_max_ua;
+        const uint32_t offered = (uint32_t)b->value[BmUsbMax];
+        return offered > cap ? cap : offered;
+    }
+    return 0u;
 }
 
 /* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries per port type. */
@@ -358,8 +373,8 @@ static int finish(ShengBattmgr *b)
     if (b->cursor == NO_CYCLE || b->cursor < BmFields) return 0;
     b->cursor = NO_CYCLE;
     b->cycles_done++;
-    check_limit(b);
     check_charge_limit(b);
+    check_limit(b);
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -472,7 +487,8 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         b->limit_result = (int32_t)le32(data + 20);
         if (!b->limit_result) b->limit_sets++;
         b->limit_in_flight = 0;
-        sheng_battmgr_refresh(b, 0);  /* read the limit back */
+        if (b->cursor == NO_CYCLE || b->cursor > BmUsbLimit)
+            sheng_battmgr_refresh(b, 0);  /* read the limit back */
         return BmAnswer;
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}

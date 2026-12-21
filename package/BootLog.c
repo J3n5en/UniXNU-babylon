@@ -110,6 +110,20 @@ static const char boot_log_dc_fmt_58[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_59[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-chip] ltssm=%x hotrst=%x cookie=%x warm=%x warm-after=%x cause=%x global-before=%x after=%x mhistatus=%x->%x ee=%x aspm-ctl=%x msi-ctl=%x";
 static const char boot_log_dc_fmt_60[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-pon] ppid/owner=%x bytes08..27=%08x %08x %08x %08x %08x %08x %08x %08x sn7=%08x sid=%08x";
 static const char boot_log_dc_fmt_61[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-mhi-ms] smmu-substep=%u last-smmu-access=%x buffers=%u found=%u read=%u smmu=%u sbl=%u ctx=%u end=%u";
+static const char boot_log_dc_fmt_62[] __attribute__((section("__DATA_CONST,__const"))) = "[staged apps union] stage %d status %d";
+static const char boot_log_dc_fmt_63[] __attribute__((section("__DATA_CONST,__const"))) = "[cryptex os] stage=%d status=%d gestalt-cache=%d ls-store=%d";
+static const char boot_log_dc_fmt_64[] __attribute__((section("__DATA_CONST,__const"))) = "[cryptex app] stage=%d status=%d";
+static const char boot_log_dc_fmt_65[] __attribute__((section("__DATA_CONST,__const"))) = "S st=%d dirs=%d files=%d mib=%d fail=%d err=%d";
+static const char boot_log_dc_fmt_66[] __attribute__((section("__DATA_CONST,__const"))) = "B st=%d irq=%d rep=%d mask=%x apid=%d/%d off=%d pdc=%x err=%d spur=%d";
+static const char boot_log_dc_fmt_67[] __attribute__((section("__DATA_CONST,__const"))) = "SL st=%d n=%d lid=%d pwr=%d lidc=%d reg=%d will=%d on=%d";
+static const char boot_log_dc_fmt_68[] __attribute__((section("__DATA_CONST,__const"))) = " ph=%u n=%u spur=%u mask=%u tick=%u unarm=%u id=%u why=%u off=%u";
+static const char boot_log_dc_fmt_69[] __attribute__((section("__DATA_CONST,__const"))) = " hid=%d/%d/%d/%d/%d/%x";
+static const char boot_log_dc_fmt_70[] __attribute__((section("__DATA_CONST,__const"))) = " acc=%d,%d,%d/%d";
+static const char boot_log_dc_fmt_71[] __attribute__((section("__DATA_CONST,__const"))) = " tp=x%d-%d,y%d-%d";
+static const char boot_log_dc_fmt_72[] __attribute__((section("__DATA_CONST,__const"))) = "KA req=%u unans=%u rounds=%u done=%u tmo=%u stale=%u gen=%u ms=%u";
+static const char boot_log_dc_fmt_73[] __attribute__((section("__DATA_CONST,__const"))) = "DV st=%x fail=%u/%d/%d tok=%u/%u cb=%u rpmb=%u/%u/%u/%u br=%u fw=%u addon=%u wq=%u req=%u ms=%u ufs=%u/%x/%u sect=%u";
+static const char boot_log_dc_fmt_74[] __attribute__((section("__DATA_CONST,__const"))) = "L path runs=%d fades=%d irq=%d/%d mode=%d tmo=%d done=%d empty=%d last=%x";
+static const char boot_log_dc_fmt_75[] __attribute__((section("__DATA_CONST,__const"))) = "L2 ia=%d ib=%d mode=%d to=%d tries=%d done=%d";
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 extern void boot_cache_loader_log_capture(unsigned) __attribute__((weak_import));
@@ -320,6 +334,11 @@ extern char native_lookup_log[160][112] __attribute__((weak_import));
 extern volatile unsigned native_lookup_count __attribute__((weak_import));
 extern volatile uint32_t native_dpu_pipes[54] __attribute__((weak_import));
 extern volatile uint32_t native_dpu_more[40] __attribute__((weak_import));
+extern volatile uint32_t babylon_disp_snap[64] __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_closed __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_events __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_gpio __attribute__((weak_import));
+extern volatile uint32_t babylon_sec_touch_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_smmu[24] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -881,7 +900,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_gpu_addon5_status ? native_gpu_addon5_status : 0);
     at = put(out, at, cap, row, sizeof row);
     // the staged system apps' union view over /Applications (owner-staged-apps=1): stage 5 = mounted, both entries visible
-    snprintf(row, sizeof row, "[staged apps union] stage %d status %d", &native_staged_union_stage ? native_staged_union_stage : 0,
+    snprintf(row, sizeof row, boot_log_dc_fmt_62, &native_staged_union_stage ? native_staged_union_stage : 0,
              &native_staged_union_status ? native_staged_union_status : 0);
     at = put(out, at, cap, row, sizeof row);
   }
@@ -889,20 +908,20 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // removed MobileGestalt cache (0 removed, 2 none there).
   if (&native_cryptex_os_stage && &native_gestalt_cache_status) {
     char row[80];
-    snprintf(row, sizeof row, "[cryptex os] stage=%d status=%d gestalt-cache=%d ls-store=%d", native_cryptex_os_stage, native_cryptex_os_status,
+    snprintf(row, sizeof row, boot_log_dc_fmt_63, native_cryptex_os_stage, native_cryptex_os_status,
              native_gestalt_cache_status, &native_ls_store_status ? native_ls_store_status : -9);
     at = put(out, at, cap, row, sizeof row);
   }
   if (&native_owner_app_cryptex_stage && &native_owner_app_cryptex_status) {
     char row[80];
-    snprintf(row,sizeof row,"[cryptex app] stage=%d status=%d", native_owner_app_cryptex_stage, native_owner_app_cryptex_status);
+    snprintf(row,sizeof row,boot_log_dc_fmt_64, native_owner_app_cryptex_stage, native_owner_app_cryptex_status);
     at=put(out,at,cap,row,sizeof row);
   }
   // The one-time copy of the OS volume's staged system apps into Data (kern_exec.c native_staged_apps_prepare): stage (2 copied, 3 copied
   // before, -1 no source), directories, files, MiB, failures and the last error.
   if (&native_staged_apps_stage) {
     char row[120];
-    snprintf(row, sizeof row, "S st=%d dirs=%d files=%d mib=%d fail=%d err=%d", native_staged_apps_stage, native_staged_apps_dirs,
+    snprintf(row, sizeof row, boot_log_dc_fmt_65, native_staged_apps_stage, native_staged_apps_dirs,
              native_staged_apps_files, native_staged_apps_mib, native_staged_apps_failed, native_staged_apps_error);
     at = put(out, at, cap, row, sizeof row);
     if (native_staged_apps_stage == 1 && &native_staged_apps_path) {
@@ -914,7 +933,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // GPIO APIDs, interrupts of other APIDs cleared, PDC version, last error, spurious interrupts.
   if (&native_buttons_stats) {
     char row[120];
-    snprintf(row, sizeof row, "B st=%d irq=%d rep=%d mask=%x apid=%d/%d off=%d pdc=%x err=%d spur=%d", native_buttons_stats[0], native_buttons_stats[1],
+    snprintf(row, sizeof row, boot_log_dc_fmt_66, native_buttons_stats[0], native_buttons_stats[1],
              native_buttons_stats[2], native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6],
              native_buttons_stats[7], native_buttons_stats[8], native_buttons_stats[9]);
     at = put(out, at, cap, row, sizeof row);
@@ -926,11 +945,11 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // where a sleep that never came back stopped.
   if (&sheng_sleep_stats && sheng_sleep_stats[0]) {
     char row[220];
-    int n = snprintf(row, sizeof row, "SL st=%d n=%d lid=%d pwr=%d lidc=%d reg=%d will=%d on=%d", sheng_sleep_stats[0], sheng_sleep_stats[1],
+    int n = snprintf(row, sizeof row, boot_log_dc_fmt_67, sheng_sleep_stats[0], sheng_sleep_stats[1],
                      sheng_sleep_stats[2], sheng_sleep_stats[3], sheng_sleep_stats[4], sheng_sleep_stats[5], sheng_sleep_stats[6],
                      sheng_sleep_stats[7]);
     if (&armcpu_sleep_stats && n > 0 && (size_t)n < sizeof row) {
-      snprintf(row + n, sizeof row - (size_t)n, " ph=%u n=%u spur=%u mask=%u tick=%u unarm=%u id=%u why=%u off=%u", armcpu_sleep_stats.phase,
+      snprintf(row + n, sizeof row - (size_t)n, boot_log_dc_fmt_68, armcpu_sleep_stats.phase,
                armcpu_sleep_stats.entries, armcpu_sleep_stats.spurious, armcpu_sleep_stats.masked, armcpu_sleep_stats.ticks,
                armcpu_sleep_stats.unarmed, armcpu_sleep_stats.last_intid, armcpu_sleep_stats.last_reason, armcpu_sleep_stats.cpu_off_failures);
     }
@@ -949,13 +968,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                      native_keyboard_stats[10], native_keyboard_stats[11], native_keyboard_stats[13], native_keyboard_stats[12],
                      native_keyboard_stats[14], native_keyboard_stats[15], native_keyboard_stats[16]);
     if (n > 0 && (size_t)n < sizeof row && &native_keyboard_hid_stats)
-      n += snprintf(row + n, sizeof row - (size_t)n, " hid=%d/%d/%d/%d/%d/%x", native_keyboard_hid_stats[0], native_keyboard_hid_stats[1],
+      n += snprintf(row + n, sizeof row - (size_t)n, boot_log_dc_fmt_69, native_keyboard_hid_stats[0], native_keyboard_hid_stats[1],
                     native_keyboard_hid_stats[2], native_keyboard_hid_stats[3], native_keyboard_hid_stats[4], native_keyboard_hid_stats[5]);
     if (n > 0 && (size_t)n < sizeof row && &native_keyboard_accel)
-      n += snprintf(row + n, sizeof row - (size_t)n, " acc=%d,%d,%d/%d", native_keyboard_accel[0], native_keyboard_accel[1],
+      n += snprintf(row + n, sizeof row - (size_t)n, boot_log_dc_fmt_70, native_keyboard_accel[0], native_keyboard_accel[1],
                     native_keyboard_accel[2], native_keyboard_accel[3]);
     if (n > 0 && (size_t)n < sizeof row && &native_keyboard_touch_range)
-      snprintf(row + n, sizeof row - (size_t)n, " tp=x%d-%d,y%d-%d", native_keyboard_touch_range[0], native_keyboard_touch_range[1],
+      snprintf(row + n, sizeof row - (size_t)n, boot_log_dc_fmt_71, native_keyboard_touch_range[0], native_keyboard_touch_range[1],
                native_keyboard_touch_range[2], native_keyboard_touch_range[3]);
     at = put(out, at, cap, row, sizeof row);
   }
@@ -963,7 +982,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // started, tokens sent, rounds timed out, stale tokens, the gen of the last authentication and its ms from request to token.
   if (&native_keyboard_auth) {
     char row[160];
-    snprintf(row, sizeof row, "KA req=%u unans=%u rounds=%u done=%u tmo=%u stale=%u gen=%u ms=%u", native_keyboard_auth[0],
+    snprintf(row, sizeof row, boot_log_dc_fmt_72, native_keyboard_auth[0],
              native_keyboard_auth[1], native_keyboard_auth[2], native_keyboard_auth[3], native_keyboard_auth[4], native_keyboard_auth[5],
              native_keyboard_auth[6], native_keyboard_auth[7]);
     at = put(out, at, cap, row, sizeof row);
@@ -974,8 +993,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // (1 info, 2 out, 3 in); the RPMB size in 512-byte sectors (0 until known).
   if (&native_devauth_stats) {
     char row[320];
-    snprintf(row, sizeof row, "DV st=%x fail=%u/%d/%d tok=%u/%u cb=%u rpmb=%u/%u/%u/%u br=%u fw=%u addon=%u wq=%u req=%u ms=%u ufs=%u/%x/%u "
-             "sect=%u", native_devauth_stats[0], native_devauth_stats[1], (int)native_devauth_stats[2], (int)native_devauth_stats[3],
+    snprintf(row, sizeof row, boot_log_dc_fmt_73, native_devauth_stats[0], native_devauth_stats[1], (int)native_devauth_stats[2], (int)native_devauth_stats[3],
              native_devauth_stats[4], native_devauth_stats[5], native_devauth_stats[6], native_devauth_stats[7], native_devauth_stats[8],
              native_devauth_stats[9], native_devauth_stats[10], native_devauth_stats[11], native_devauth_stats[12],
              &native_devauth_addon_waits ? native_devauth_addon_waits : 0u, native_devauth_stats[13], native_devauth_stats[14],
@@ -1013,14 +1031,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              &native_backlight_request ? native_backlight_request[0] : -1, &native_backlight_request ? native_backlight_request[1] : -1);
     at = put(out, at, cap, row, sizeof row);
     // The request path and the engines: request timer runs, fades begun, interrupts from a and b, interrupt mode, timeouts, transfers.
-    snprintf(row, sizeof row, "L path runs=%d fades=%d irq=%d/%d mode=%d tmo=%d done=%d empty=%d last=%x", &native_backlight_request ? native_backlight_request[2] : -1,
+    snprintf(row, sizeof row, boot_log_dc_fmt_74, &native_backlight_request ? native_backlight_request[2] : -1,
              &native_backlight_request ? native_backlight_request[3] : -1, native_backlight_stats[10], native_backlight_stats[11],
              native_backlight_stats[12], native_backlight_stats[13], native_backlight_stats[15],
              &native_backlight_request ? native_backlight_request[4] : -1, &native_backlight_request ? (unsigned)native_backlight_request[5] : 0u);
     at = put(out, at, cap, row, sizeof row);
     // How transfers complete: interrupts from each engine, interrupt mode (1 attached, 0 polling, else the attach result), timeouts,
     // attach tries and transfers done.
-    snprintf(row, sizeof row, "L2 ia=%d ib=%d mode=%d to=%d tries=%d done=%d", native_backlight_stats[10], native_backlight_stats[11],
+    snprintf(row, sizeof row, boot_log_dc_fmt_75, native_backlight_stats[10], native_backlight_stats[11],
              native_backlight_stats[12], native_backlight_stats[13], native_backlight_stats[14], native_backlight_stats[15]);
     at = put(out, at, cap, row, sizeof row);
   }
@@ -2074,6 +2092,31 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
         at = put(out, at, cap, line, sizeof line);
       }
     }
+  }
+  if (&babylon_disp_snap && babylon_disp_snap[0]) {
+    const volatile uint32_t *s = babylon_disp_snap;
+    char row[240];
+    snprintf(row, sizeof row, "[babylon disp cc] gdsc=%x ahb=%x mdp=%x p0/1=%x/%x b0/1=%x/%x e0/1=%x/%x sec_off=%u",
+             s[1], s[2], s[3], s[4], s[5], s[6], s[8], s[10], s[11], s[62]);
+    at = put(out, at, cap, row, sizeof row);
+    snprintf(row, sizeof row, "[babylon disp dsi] d0=%x/%x/%x/%x/%x d1=%x/%x/%x/%x/%x",
+             s[13], s[14], s[15], s[16], s[17], s[21], s[22], s[23], s[24], s[25]);
+    at = put(out, at, cap, row, sizeof row);
+    snprintf(row, sizeof row, "[babylon disp mdp] i1=%x/%x/%x/%x i2=%x/%x/%x/%x ctl0=%x/%x ctl1=%x/%x p%u=%x@%x/%x p%u=%x@%x/%x",
+             s[28], s[29], s[30], s[31], s[32], s[33], s[34], s[35], s[36], s[37], s[39], s[40],
+             s[48], s[49], s[50], s[51], s[52], s[53], s[54], s[55]);
+    at = put(out, at, cap, row, sizeof row);
+    snprintf(row, sizeof row, "[babylon fold] closed=%u events=%u gpio17=%x pins 86=%x 87=%x 133=%x 178=%x 186=%x",
+             &babylon_fold_closed ? babylon_fold_closed : 0u, &babylon_fold_events ? babylon_fold_events : 0u,
+             &babylon_fold_gpio ? babylon_fold_gpio : s[56], s[57], s[58], s[59], s[60], s[61]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&babylon_sec_touch_stats && babylon_sec_touch_stats[0]) {
+    const volatile uint32_t *t = babylon_sec_touch_stats;
+    char row[160];
+    snprintf(row, sizeof row, "[babylon sec-touch] st=%d id=%04x fw=%04x frames=%u ev=%u err=%u last=%u,%u",
+             (int)t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // Display controller state (DisplayTimingProbe.cpp): per interface timing enable, config, counter enable, frame count then one second
   // later, line count, vsync period, status; then every pipe's size/address/stride/format and the CTLs.

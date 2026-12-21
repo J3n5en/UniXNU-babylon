@@ -49,11 +49,69 @@
 #define TB_GPIO_IRQ 25                        // novatek,irq-gpio = <&tlmm 25 0x2001>
 #define TB_FUNC_QUP1_SE4 1                    // PINGROUP(44..47, qup1_se4, ...): function slot 1
 #define TB_DRIVE_6MA 2                        // drive-strength = <6>: 2 mA steps encoded as (mA/2)-1
+#define TB_DRIVE_16MA 7                       // the vendor's CS line: 16 mA
+#define TB_PULL_UP 3u                         // GPIO_CFG [1:0]: 0 none, 3 pull-up
 #define TB_SPI_MODE 0                         // sheng.dts touchscreen@0: spi-max-frequency 19200000, mode 0
 #define TB_SPI_DEFAULT_HZ 19200000u   // board DT: touchscreen spi-max-frequency = <19200000>
 #define TB_SPI_MAX_HZ 19200000u
 
 static inline uint32_t tb_pin_cfg(unsigned func, unsigned drive_code) {return (func&15u)<<2|(drive_code&7u)<<6;}   // pull disabled
+
+/* ---- ST FingerTip FST2 (babylon's inner touch, "st,spi-pri") ------------------------------------
+ * babylon (Xiaomi MIX Fold 3) wires the same serial engine (QUP1 SE4) and pins (GPIO 44..47, IRQ 25)
+ * as sheng, with reset on GPIO 24 and RPMh rails ldob12 (1.8 V) / ldob16 (2.8 V, max). */
+#define TB_FTS_SE_BASE TB_SE_BASE
+#define TB_FTS_SE_SIZE TB_SE_SIZE
+#define TB_FTS_RSC_BASE 0x0017a20000ULL      // apps_rsc drv@2
+#define TB_FTS_RSC_SIZE 0x10000ULL
+#define TB_FTS_RSC_TCS 2
+#define TB_FTS_GPIO_IRQ 25
+#define TB_FTS_GPIO_RESET 24
+#define TB_FTS_DRIVE_6MA TB_DRIVE_6MA
+#define TB_FTS_SPI_MODE 0
+#define TB_FTS_SPI_HZ 4000000u
+#define TB_FTS_CHIP_ID 0x3652u
+#define TB_FTS_X_MAX 19140u
+#define TB_FTS_Y_MAX 21600u
+#define TB_FTS_PUBLISH_X_MAX 30480u
+#define TB_FTS_PUBLISH_Y_MAX 20320u
+#define TB_IS_FTS_BOARD 1
+#define TB_FTS_HW_GPIO_PU 0x20000034u
+#define TB_FTS_HW_MISO_CONFIG 0x2000003eu
+#define TB_FTS_HW_SPI4_CONFIG 0x2000002du
+#define TB_FTS_HW_GPIO_PU_VALUE 0x02
+#define TB_FTS_HW_MISO_VALUE 0x07
+#define TB_FTS_HW_SPI4_VALUE 0x02
+#define TB_FTS_HW_CHIP_ID 0x20000000u
+#define TB_FTS_DVDD_RESOURCE "ldob12"
+#define TB_FTS_AVDD_RESOURCE "ldob16"
+#define TB_FTS_DVDD_MV 1800u
+#define TB_FTS_AVDD_MV 2800u
+#define TB_FTS_RAILS_SKIPPED 0
+
+/* ---- ST FingerTip FST2 secondary (babylon's outer touch, "st,spi-sec") --------------------------
+ * QUP2 SE0 (spi@880000, wrapper 0x8c0000, SMMU SID 0x423), GPIO 56..59 (qup2_se0_l0..l3_mira, func 1),
+ * IRQ GPIO 14, Reset GPIO 13, rails on wl2866d (qupv3_hub_i2c3@98c000 addr 0x28: dvdd2/avdd2). */
+#define TB_SEC_QUP_WRAPPER_BASE 0x008c0000ULL
+#define TB_SEC_SE_BASE 0x00880000ULL
+#define TB_SEC_SE_SIZE 0x4000ULL
+#define TB_SEC_QUP_SMMU_SID 0x423
+#define TB_SEC_GCC_VOTE_ENABLE 0x52010
+#define TB_SEC_VOTE_ALL 0x1fu
+#define TB_SEC_HALT_M_AHB 0x233cc
+#define TB_SEC_HALT_S_AHB 0x233d0
+#define TB_SEC_HALT_CORE 0x233d4
+#define TB_SEC_HALT_CORE_2X 0x23004
+#define TB_SEC_HALT_SE0 0x1e004
+#define TB_SEC_SE0_RCG 0x1e010
+#define TB_SEC_GPIO_SPI_MISO 56
+#define TB_SEC_FUNC_QUP2_SE0 1
+#define TB_SEC_FTS_GPIO_IRQ 14
+#define TB_SEC_FTS_GPIO_RESET 13
+#define TB_SEC_FTS_X_MAX 10800u
+#define TB_SEC_FTS_Y_MAX 25200u
+#define TB_SEC_WL2866D_I2C_BASE 0x0098c000ULL
+#define TB_SEC_WL2866D_ADDR 0x28u
 static inline uint32_t tb_tlmm_ctl(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE;}
 static inline uint32_t tb_tlmm_io(unsigned gpio) {return (uint32_t)gpio*TB_GPIO_STRIDE+4;}
 

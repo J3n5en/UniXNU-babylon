@@ -39,9 +39,19 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ('AudioServerPlugIn.h', 'AudioHardwareBase.h', 'AudioHardware.h'):
         (headers / name).symlink_to(Path(mac) / 'System/Library/Frameworks/CoreAudio.framework/Headers' / name)
     executable = contents / 'MacOS/ShengAudio' if macos else bundle / 'ShengAudio'
-    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', mac if macos else ios, '-I', tmp, '-I', str(PACKAGE), '-O2', '-g0',
-                    '-Wall', '-Wextra', '-Werror', '-bundle', '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',
-                    str(ROOT / 'hal/ShengAudioPlugIn.c'), '-o', str(executable)], check=True)
+    rnnoise_dir = ROOT / 'hal/rnnoise'
+    rnnoise_objs = []
+    sdk = mac if macos else ios
+    for src_name in ('kiss_fft.c', 'celt_lpc.c', 'pitch.c', 'rnn.c', 'rnn_data.c', 'denoise.c'):
+        obj = Path(tmp) / (src_name + '.o')
+        subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', sdk, '-I', str(rnnoise_dir),
+                        '-O2', '-g0', '-fvisibility=hidden', '-Wno-unused-parameter', '-Wno-sign-compare',
+                        '-Wno-missing-field-initializers', '-c', str(rnnoise_dir / src_name), '-o', str(obj)], check=True)
+        rnnoise_objs.append(str(obj))
+    subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', sdk, '-I', tmp, '-I', str(PACKAGE),
+                    '-I', str(ROOT / 'hal'), '-O2', '-g0', '-Wall', '-Wextra', '-Werror', '-bundle',
+                    '-fvisibility=hidden', '-framework', 'CoreFoundation', '-framework', 'IOKit',
+                    str(ROOT / 'hal/ShengAudioPlugIn.c'), *rnnoise_objs, '-o', str(executable)], check=True)
 if macos:
     info = plistlib.loads((ROOT / 'hal/Info.plist').read_bytes())
     info['CFBundleSupportedPlatforms'] = ['MacOSX']
@@ -53,7 +63,12 @@ else:
 pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384' if ('27' in target or macos) else '4096')
 if pagesize not in ('4096', '16384'):
     raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {pagesize!r}')
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', pagesize, '--identifier', 'org.unixnu.sheng.audio', str(bundle)], check=True)
+sign_id = os.environ.get('BABYLON_CODESIGN_ID', '-')
+sign_cmd = ['codesign', '--force', '--sign', sign_id, '--pagesize', pagesize, '--identifier', 'org.unixnu.sheng.audio']
+if sign_id != '-':
+    sign_cmd += ['--timestamp=none']
+sign_cmd.append(str(bundle))
+subprocess.run(sign_cmd, check=True)
 subprocess.run(['codesign', '--verify', '--strict', str(bundle)], check=True)
 detail = subprocess.run(['codesign', '--display', '--verbose=4', str(bundle)], capture_output=True, text=True, check=True).stderr
 cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M).group(1)

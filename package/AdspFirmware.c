@@ -5,6 +5,7 @@
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
 // Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
 // bring-up.
+#include <stdbool.h>
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -13,6 +14,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
 
@@ -28,10 +30,26 @@ struct partition {
     uint32_t lun;
     uint64_t first;
     uint64_t cached;  // block in block (UINT64_MAX: none)
+    int last_err;
     uint8_t block[4096];
 };
+static IOLock *gModemLock;
 static struct partition *gPart;
 static FatVolume *gVolume;
+
+// Allocated lazily by the first modem: caller (race-free CAS, never freed) to serialize
+// concurrent AdspProbe + FingerprintProbe access to gPart/gVolume/block[4096].
+static IOLock *getModemLock(void)
+{
+    IOLock *lock = __atomic_load_n(&gModemLock, __ATOMIC_ACQUIRE);
+    while (!lock) {
+        IOLock *candidate = IOLockAlloc();
+        if (!candidate) {IOSleep(1); continue;}
+        if (__atomic_compare_exchange_n(&gModemLock, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) lock = candidate;
+        else IOLockFree(candidate);
+    }
+    return lock;
+}
 
 // Bytes of the partition: whole blocks straight into to, the ends of a range through the one-block cache.
 static int partitionRead(void *context, uint64_t offset, void *to, size_t length)
@@ -43,13 +61,13 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
         const size_t within = (size_t)(offset % 4096);
         if (!within && length >= 4096) {
             const uint32_t n = length / 4096 > 256 ? 256 : (uint32_t)(length / 4096);
-            if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return EIO;
+            if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) {p->last_err = EIO; return EIO;}
             out += (size_t)n * 4096; offset += (uint64_t)n * 4096; length -= (size_t)n * 4096;
             continue;
         }
         if (p->cached != lba) {
             p->cached = UINT64_MAX;
-            if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return EIO;
+            if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) {p->last_err = EIO; return EIO;}
             p->cached = lba;
         }
         const size_t take = 4096 - within < length ? 4096 - within : length;
@@ -72,7 +90,8 @@ static int mountPartition(void)
         // ENXIO while the UFS driver is not ready yet: the caller tries again later
         if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
         p->cached = UINT64_MAX;
-        rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+        p->last_err = 0;
+        rc = fat_mount(v, blocks * 4096, partitionRead, p) ? (p->last_err ? p->last_err : EFTYPE) : 0;
     }
     if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
     gPart = p;
@@ -130,7 +149,10 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
     struct sheng_fw *fw = IOMallocType(struct sheng_fw);
     int error;
     if (!strncmp(path, "modem:", 6)) {
+        IOLock *lock = getModemLock();
+        IOLockLock(lock);
         error = openModem(path + 6, &fw->modem, size);
+        IOLockUnlock(lock);
     } else {
         vfs_context_t ctx = vfs_context_kernel();
         struct vnode_attr va;
@@ -155,7 +177,13 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct sheng_fw *fw = handle;
-    if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (fw->modem) {
+        IOLock *lock = getModemLock();
+        IOLockLock(lock);
+        const int rc = qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length);
+        IOLockUnlock(lock);
+        return rc ? EIO : 0;
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {

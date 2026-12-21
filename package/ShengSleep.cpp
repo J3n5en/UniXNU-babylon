@@ -18,6 +18,8 @@
 #include <pexpert/pexpert.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
+extern "C" void babylon_root_report_user_input(IOPMrootDomain *root)
+    __asm__("__ZN14IOPMrootDomain15reportUserInputEv");
 #endif
 extern "C" {
 #include "ShengSleep.h"
@@ -50,6 +52,9 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import))
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
+extern "C" void babylon_sensors_set_sleep(int sleeping);                                  // BabylonSensors.cpp
+extern "C" void native_legacy_direct_note_sleep(uint32_t sleeping);                       // GopFramebuffer (lock-free)
+extern "C" void sheng_dpu9_reset_layout(void);                                            // ShengDpu9Backend.cpp
 extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
@@ -157,6 +162,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
+        babylon_sensors_set_sleep(1);
+        native_legacy_direct_note_sleep(1u);
         if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -168,6 +175,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        native_legacy_direct_note_sleep(0u);
+        sheng_dpu9_reset_layout();
+        babylon_sensors_set_sleep(0);
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         break;
     case kIOMessageSystemWillPowerOn:
@@ -176,6 +186,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        native_legacy_direct_note_sleep(0u);
+        sheng_dpu9_reset_layout();
+        babylon_sensors_set_sleep(0);
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
@@ -183,7 +196,10 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         IOLog("sheng sleep: woke by %s (intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, cpu_off failures "
               "%u, phase %u\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks), st.entries,
               st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase);
-        if (root && gSource != ShengWakeNone) root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (root && gSource != ShengWakeNone) {
+            babylon_root_report_user_input(root);
+            root->requestUserActive(root, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        }
         break;
     }
     default:

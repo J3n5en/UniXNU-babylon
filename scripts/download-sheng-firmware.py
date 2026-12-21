@@ -27,7 +27,7 @@ if retained.is_file():
         print(f'firmware inputs already extracted from {URL.rsplit("/", 1)[1]}')
         raise SystemExit(0)
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--connections', type=int, default=32)
+parser.add_argument('--connections', type=int, default=8)
 args = parser.parse_args()
 if not 1 <= args.connections <= 64:
     parser.error('Use between 1 and 64 connections')
@@ -35,13 +35,30 @@ directory.mkdir(parents=True, exist_ok=True)
 target = directory / URL.rsplit('/', 1)[1]
 partial = target.with_suffix('.tgz.part')
 state_path = target.with_suffix('.tgz.ranges.json')
-request = urllib.request.Request(URL, headers={'Range': 'bytes=0-0'})
-with urllib.request.urlopen(request, timeout=30) as response:
-    match = re.fullmatch(r'bytes 0-0/(\d+)', response.headers.get('Content-Range', ''))
-    if response.status != 206 or not match or response.read() != b'\x1f':
-        raise SystemExit('Expected a ranged gzip response; refusing a whole-body fallback')
-    size = int(match[1])
-    etag = response.headers.get('ETag')
+def probe():
+    request = urllib.request.Request(URL, headers={'Range': 'bytes=0-0'})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        match = re.fullmatch(r'bytes 0-0/(\d+)', response.headers.get('Content-Range', ''))
+        if response.status != 206 or not match or response.read() != b'\x1f':
+            raise SystemExit('Expected a ranged gzip response; refusing a whole-body fallback')
+        return int(match[1]), response.headers.get('ETag')
+
+
+# The hosted runner's resolver intermittently drops the CDN name (Errno 8) on the
+# first try. The per-range workers already retry; this first probe did not, and a
+# single transient lookup took the whole firmware preflight down with it.
+size = etag = None
+for attempt in range(6):
+    try:
+        size, etag = probe()
+        break
+    except SystemExit:
+        raise
+    except Exception as error:
+        if attempt == 5:
+            raise SystemExit(f'firmware CDN probe failed after 6 attempts: {error}')
+        print(f'firmware CDN probe attempt {attempt + 1}/6 failed: {error}', flush=True)
+        time.sleep(2 ** attempt)
 chunk_size = 8 * 1024 * 1024
 count = (size + chunk_size - 1) // chunk_size
 state = {'url': URL, 'bytes': size, 'etag': etag, 'chunk_bytes': chunk_size, 'completed': {}}
@@ -70,7 +87,7 @@ def persist():
 def fetch(index):
     begin = index * chunk_size
     end = min(size, begin + chunk_size)
-    for attempt in range(4):
+    for attempt in range(8):
         if stop.is_set():
             raise RuntimeError('Download cancelled after another range failed')
         try:
@@ -100,11 +117,16 @@ def fetch(index):
                 if len(state['completed']) % 8 == 0 or len(state['completed']) >= count - 32:
                     persist()
             return end - begin
-        except Exception:
-            if attempt == 3:
+        except Exception as error:
+            if attempt == 7:
                 stop.set()
                 raise
-            time.sleep(0.5 * (attempt + 1))
+            # Errno 55 (ENOBUFS) means the kernel ran out of socket buffer space
+            # while the parallel range workers were pulling 8 MiB each; it needs a
+            # longer pause than an interrupted read or a slow range.
+            backoff = min(30, 2 ** attempt) if 'buffer space' in str(error) else min(10, 0.5 * 2 ** attempt)
+            print(f'range {index} attempt {attempt + 1}/8 failed: {error}; retrying in {backoff:.1f}s', flush=True)
+            time.sleep(backoff)
 
 
 try:

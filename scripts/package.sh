@@ -222,6 +222,12 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+# Keep dual-boot Android f2fs intact by patching ShengUfs to honor native-ufs-root-base=<LBA>.
+UFS_PATCH="$DEVICE/scripts/apply-shengufs-root-base.py"
+if [ -f "$UFS_PATCH" ] && [ -d "$DEVICE/drivers/ShengUfs" ]; then
+  python3 "$UFS_PATCH" "$DEVICE/drivers/ShengUfs"
+fi
+
 # Prepare Ath12kWifi upstream Linux driver sources when Wi-Fi is enabled.
 WIFI_FETCH="$DEVICE/drivers/Ath12kWifi/tools/fetch-sources.py"
 if [ "$NO_DEPS" = 0 ] && [ -f "$WIFI_FETCH" ]; then

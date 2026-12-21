@@ -36,6 +36,7 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
+#define SHENG_BATTMGR_PD_ICL_MAX_UA 3000000u
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -64,6 +65,7 @@ typedef struct {
      * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
      * (the firmware's, or -60 timed out) */
     uint32_t sdp_limit_ua;
+    uint32_t pd_icl_max_ua;       /* max safe ICL lift (uA) for unverified standard USB-PD when ADSP under-clamps; 0 disables */
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;

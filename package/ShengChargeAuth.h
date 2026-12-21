@@ -7,6 +7,8 @@
  * 87ac0f2347eb and xiaomi-mipps-auth 9176efbdf276. The firmware owns PD/PPS
  * contracts, charge pumps, current limits and thermal regulation. */
 #define SHENG_CHARGE_REQUEST_BYTES 52u
+#define SHENG_CHARGE_PDO2_MAX_RETRIES 16u
+#define SHENG_CHARGE_SVID_MAX_RETRIES 10u
 enum {
     ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
@@ -41,6 +43,8 @@ void sheng_charge_auth_init(ShengChargeAuth *, const ShengChargeCrypto *);
 void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
 /* Called after a battery refresh. Authentication runs once per PD attachment. */
 void sheng_charge_auth_observe(ShengChargeAuth *, int online, int usb_type, uint64_t now_ms);
+/* Called after system wake: cleanly re-checks adapter auth if not yet verified without blocking sleep/shutdown. */
+void sheng_charge_auth_wake(ShengChargeAuth *, uint64_t now_ms);
 /* All requests share the battery manager's serialized GLINK queue. */
 uint32_t sheng_charge_auth_next(ShengChargeAuth *, uint64_t now_ms, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]);
 int sheng_charge_auth_receive(ShengChargeAuth *, const uint8_t *, uint32_t, uint64_t now_ms);

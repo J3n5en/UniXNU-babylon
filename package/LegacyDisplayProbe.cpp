@@ -5,6 +5,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
@@ -15,6 +18,9 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include "LidClamshell.h"
+#include "ShengDisplayStandby.h"
+#include "BabylonOledUlps.h"
+#include "TouchBoard.h"
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -34,6 +40,857 @@ static IOMemoryMap *diagnosticAnchorMapping;
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) __attribute__((weak_import));
 static IORegistryEntry *unitScaleChosen;
 static bool unitScaleAdded,unitRotationAdded;
+// babylon (Xiaomi MIX Fold 3) dual-display bring-up telemetry & fold-state monitor.
+// [0] valid, [1..11] DISP_CC (gdsc, ahb, mdp, pclk0, pclk1, byte0, byte0i, byte1, byte1i, esc0, esc1),
+// [12..19] DSI0 (hw, ctrl, st0, clk, clkst, lane, dma, vid), [20..27] DSI1 (same),
+// [28..35] INTF1/2 (timing_en, status, tear_check, autorefresh x2),
+// [36..47] CTL0..3 (layer0, intf_active, flush x4),
+// [48..55] first 2 active SSPP pipes (idx, src_size, src0_addr, stride0 x2),
+// [56..61] TLMM IO+CTL (gpio 17, 86, 87, 133, 178, 186), [62] sec_off_applied, [63] reserved.
+extern "C" {
+volatile uint32_t babylon_disp_snap[64];
+volatile uint32_t babylon_disp_ext[32];
+volatile uint32_t babylon_fold_closed = 0;
+volatile uint32_t babylon_fold_events = 0;
+volatile uint32_t babylon_fold_gpio = 0;
+volatile uint32_t babylon_active_display = 0; // 0=inner, 1=outer, 2=both
+volatile uint32_t babylon_outer_native = 0;   // 1 when macOS display mode is native 1080x2520 outer
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+}
+
+static volatile uint32_t *babylonMapAligned(uint64_t pa, uint64_t len, IOMemoryMap *&map);
+
+static IOLock *volatile gBabylonDsiCmdLock = nullptr;
+static IOLock *babylonLazyLock(IOLock *volatile *slot) {
+    IOLock *l = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return expected;
+    }
+    return fresh;
+}
+extern "C" void babylon_dsi_cmd_lock(void) {
+    if (IOLock *l = babylonLazyLock(&gBabylonDsiCmdLock)) IOLockLock(l);
+}
+extern "C" void babylon_dsi_cmd_unlock(void) {
+    if (IOLock *l = __atomic_load_n(&gBabylonDsiCmdLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+}
+
+// Sends a single MSM DSI 6G v2.7 LP DCS command packet over DSI0 or DSI1 using the reserved
+// low-32-bit DMA slot (0xd0010c00, non-overlapping with AudioProbe 0xd0000000 and OLED backlight 0xd0010800).
+static bool babylonSendDsiPacket(uint64_t dsiBase, const uint8_t *pkt, uint32_t bytes) {
+    if (!pkt || !bytes || (bytes & 3u) || bytes > 64u) return false;
+    IOMemoryMap *ccMap = nullptr, *dsiMap = nullptr, *dmaMap = nullptr;
+    bool ok = false;
+    if (volatile uint32_t *cc = babylonMapAligned(SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE, ccMap)) {
+        if (volatile uint32_t *dsi = babylonMapAligned(dsiBase, 0x1000u, dsiMap)) {
+            constexpr uint64_t kDmaPage = 0xd0010000ULL;
+            constexpr uint32_t kDmaOff = 0xc00u;
+            IODeviceMemory *dm = IODeviceMemory::withRange(kDmaPage, 4096u);
+            dmaMap = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+            if (dm) dm->release();
+            if (dmaMap) {
+                const uint32_t ctrlOff = sheng_dsi_reg_off(SHENG_DSI_XML_CTRL) / 4;
+                const uint32_t st0Off = sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0) / 4;
+                const uint32_t dmaCtlOff = sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL) / 4;
+                const uint32_t intrOff = sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL) / 4;
+                babylon_dsi_cmd_lock();
+                if (sheng_disp_mmio_clocks_ready(cc[SHENG_DISP_CC_MDSS_GDSC / 4], cc[SHENG_DISP_CC_AHB_CBCR / 4]) &&
+                    (dsi[ctrlOff] & SHENG_DSI_CTRL_ENABLE)) {
+                    uint8_t *va = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress() + kDmaOff);
+                    memcpy(va, pkt, bytes);
+                    __asm__ volatile("dc cvac, %0\ndsb sy" :: "r"(va) : "memory");
+                    for (unsigned i = 0; i < 200 && (dsi[st0Off] & SHENG_DSI_STATUS0_DMA_BUSY); ++i) IODelay(10);
+                    if (!(dsi[st0Off] & SHENG_DSI_STATUS0_DMA_BUSY)) {
+                        dsi[dmaCtlOff] = (dsi[dmaCtlOff] & ~SHENG_DSI_CMD_DMA_BROADCAST_EN) |
+                                         SHENG_DSI_CMD_DMA_FROM_FB | SHENG_DSI_CMD_DMA_LOW_POWER;
+                        dsi[intrOff] = sheng_dsi_intr_clear_word(dsi[intrOff], SHENG_DSI_IRQ_CMD_DMA_DONE);
+                        dsi[sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE) / 4] = static_cast<uint32_t>(kDmaPage + kDmaOff);
+                        dsi[sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN) / 4] = bytes;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        dsi[sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA) / 4] = 1u;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                        for (unsigned i = 0; i < 1000 && !ok; ++i) {
+                            const uint32_t intr = dsi[intrOff];
+                            if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                                dsi[intrOff] = sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE);
+                                ok = true;
+                            } else IODelay(20);
+                        }
+                    }
+                }
+                babylon_dsi_cmd_unlock();
+            }
+        }
+    }
+    if (dmaMap) dmaMap->release();
+    if (dsiMap) dsiMap->release();
+    if (ccMap) ccMap->release();
+    return ok;
+}
+
+static bool babylonSendDsiShort(uint64_t dsiBase, uint8_t dcsCmd) {
+    uint8_t pkt[4];
+    sheng_dsi_pack_dcs_short(0u, dcsCmd, 0, 0u, 1, pkt);
+    return babylonSendDsiPacket(dsiBase, pkt, sizeof pkt);
+}
+
+static bool babylonSendDsiDbv(uint64_t dsiBase, uint16_t dbv) {
+    const uint8_t pkt[8] = {
+        0x03u, 0x00u, 0x39u, static_cast<uint8_t>(SHENG_MSM_DSI_DMA_FLAG_LAST | SHENG_MSM_DSI_DMA_FLAG_LONG),
+        0x51u, static_cast<uint8_t>((dbv >> 8) & 0x0fu), static_cast<uint8_t>(dbv & 0xffu), 0x00u
+    };
+    return babylonSendDsiPacket(dsiBase, pkt, sizeof pkt);
+}
+
+static volatile uint32_t *babylonMapAligned(uint64_t pa, uint64_t len, IOMemoryMap *&map) {
+    const uint64_t mask = static_cast<uint64_t>(PAGE_SIZE) - 1u;
+    const uint64_t off = pa & mask;
+    const uint64_t span = (len + off + mask) & ~mask;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa - off, span);
+    map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (mem) mem->release();
+    return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + off) : nullptr;
+}
+
+static void babylonSnapshotDisplay() {
+    volatile uint32_t *s = babylon_disp_snap;
+    if (s[0]) return;
+    IOMemoryMap *ccMap = nullptr, *d0Map = nullptr, *d1Map = nullptr, *mdpMap = nullptr;
+    if (volatile uint32_t *cc = babylonMapAligned(SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE, ccMap)) {
+        s[1] = cc[SHENG_DISP_CC_MDSS_GDSC / 4];
+        s[2] = cc[SHENG_DISP_CC_AHB_CBCR / 4];
+        s[3] = cc[SHENG_DISP_CC_MDP_CBCR / 4];
+        s[4] = cc[SHENG_DISP_CC_PCLK0_CBCR / 4];
+        s[5] = cc[SHENG_DISP_CC_PCLK1_CBCR / 4];
+        s[6] = cc[SHENG_DISP_CC_BYTE0_CBCR / 4];
+        s[7] = cc[SHENG_DISP_CC_BYTE0_INTF_CBCR / 4];
+        s[8] = cc[SHENG_DISP_CC_BYTE1_CBCR / 4];
+        s[9] = cc[SHENG_DISP_CC_BYTE1_INTF_CBCR / 4];
+        s[10] = cc[SHENG_DISP_CC_ESC0_CBCR / 4];
+        s[11] = cc[SHENG_DISP_CC_ESC1_CBCR / 4];
+        if (sheng_disp_mmio_clocks_ready(s[1], s[2]) && sheng_disp_cbcr_is_running(s[3])) {
+            auto snapDsi = [](uint64_t base, IOMemoryMap *&m, volatile uint32_t *dst) -> volatile uint32_t * {
+                volatile uint32_t *d = babylonMapAligned(base, 0x1000u, m);
+                if (d) {
+                    dst[0] = d[SHENG_DSI_RAW_HW_VERSION / 4];
+                    dst[1] = d[sheng_dsi_reg_off(SHENG_DSI_XML_CTRL) / 4];
+                    dst[2] = d[sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0) / 4];
+                    dst[3] = d[sheng_dsi_reg_off(SHENG_DSI_XML_CLK_CTRL) / 4];
+                    dst[4] = d[sheng_dsi_reg_off(SHENG_DSI_XML_CLK_STATUS) / 4];
+                    dst[5] = d[sheng_dsi_reg_off(SHENG_DSI_XML_LANE_STATUS) / 4];
+                    dst[6] = d[sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL) / 4];
+                    dst[7] = d[sheng_dsi_reg_off(SHENG_DSI_XML_VID_CFG0) / 4];
+                }
+                return d;
+            };
+            if (volatile uint32_t *d0 = snapDsi(SHENG_DISP_DSI0_BASE, d0Map, s + 12)) {
+                babylon_disp_ext[0] = d0[sheng_dsi_reg_off(0x054u) / 4]; // CMD_MDP_STREAM0_CTRL
+                babylon_disp_ext[1] = d0[sheng_dsi_reg_off(0x058u) / 4]; // CMD_MDP_STREAM0_TOTAL
+                babylon_disp_ext[2] = d0[sheng_dsi_reg_off(0x2a4u) / 4]; // COMMAND_COMPRESSION_MODE_CTRL
+            }
+            if (volatile uint32_t *d1 = snapDsi(SHENG_DISP_DSI1_BASE, d1Map, s + 20)) {
+                babylon_disp_ext[3] = d1[sheng_dsi_reg_off(0x054u) / 4]; // CMD_MDP_STREAM0_CTRL
+                babylon_disp_ext[4] = d1[sheng_dsi_reg_off(0x058u) / 4]; // CMD_MDP_STREAM0_TOTAL
+                babylon_disp_ext[5] = d1[sheng_dsi_reg_off(0x2a4u) / 4]; // COMMAND_COMPRESSION_MODE_CTRL
+            }
+            if (volatile uint32_t *mdp = babylonMapAligned(SHENG_DISP_MDP_BASE, SHENG_DISP_MDP_SIZE, mdpMap)) {
+                babylon_disp_ext[6] = mdp[0x44004u / 4]; // LM0 OUT_SIZE
+                babylon_disp_ext[7] = mdp[0x45004u / 4]; // LM1 OUT_SIZE
+                babylon_disp_ext[8] = mdp[0x46004u / 4]; // LM2 OUT_SIZE
+                babylon_disp_ext[9] = mdp[0x47004u / 4]; // LM3 OUT_SIZE
+                babylon_disp_ext[10] = mdp[0x15000u / 4]; // CTL0 LAYER_0
+                babylon_disp_ext[11] = mdp[0x15004u / 4]; // CTL0 LAYER_1
+                babylon_disp_ext[12] = mdp[0x150e8u / 4]; // CTL0 DSC_ACTIVE
+                babylon_disp_ext[13] = mdp[0x15014u / 4]; // CTL0 TOP
+                babylon_disp_ext[14] = mdp[0x16000u / 4]; // CTL1 LAYER_0
+                babylon_disp_ext[15] = mdp[0x16008u / 4]; // CTL1 LAYER_2 (LM2!)
+                babylon_disp_ext[16] = mdp[0x160e8u / 4]; // CTL1 DSC_ACTIVE
+                babylon_disp_ext[17] = mdp[0x16048u / 4]; // CTL1 LAYER_2_EXT
+                babylon_disp_ext[18] = mdp[0x80000u / 4]; // DSC0 common
+                babylon_disp_ext[19] = mdp[0x80200u / 4]; // DSC0 enc
+                babylon_disp_ext[20] = mdp[0x81000u / 4]; // DSC1 common
+                babylon_disp_ext[21] = mdp[0x81200u / 4]; // DSC1 enc
+                const uint32_t intfOff[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
+                for (unsigned i = 0; i < 2; ++i) {
+                    const uint32_t b = intfOff[i];
+                    s[28 + 4 * i] = mdp[(b + 0x6cu) / 4];
+                    s[29 + 4 * i] = mdp[(b + SHENG_DISP_INTF_STATUS) / 4];
+                    s[30 + 4 * i] = mdp[(b + 0x284u) / 4];
+                    s[31 + 4 * i] = mdp[(b + 0x2b4u) / 4];
+                }
+                for (unsigned c = 0; c < 4; ++c) {
+                    const uint32_t b = 0x15000u + c * 0x1000u;
+                    s[36 + 3 * c] = mdp[(b + 0x00u) / 4];
+                    s[37 + 3 * c] = mdp[(b + 0xf4u) / 4];
+                    s[38 + 3 * c] = mdp[(b + 0x18u) / 4];
+                }
+                static const uint32_t kPipes[10] = {0x4000, 0x6000, 0x8000, 0xa000, 0x24000, 0x26000, 0x28000, 0x2a000, 0x2c000, 0x2e000};
+                unsigned found = 0;
+                for (unsigned p = 0; p < 10 && found < 4; ++p) {
+                    const uint32_t sz = mdp[(kPipes[p] + 0x00u) / 4];
+                    if (!sz) continue;
+                    if (found < 2) {
+                        s[48 + 4 * found] = p;
+                        s[49 + 4 * found] = sz;
+                        s[50 + 4 * found] = mdp[(kPipes[p] + 0x14u) / 4];
+                        s[51 + 4 * found] = mdp[(kPipes[p] + 0x24u) / 4];
+                    } else if (found == 2) {
+                        babylon_disp_ext[24] = p;
+                        babylon_disp_ext[25] = sz;
+                        babylon_disp_ext[26] = mdp[(kPipes[p] + 0x14u) / 4];
+                        babylon_disp_ext[27] = mdp[(kPipes[p] + 0x24u) / 4];
+                    } else {
+                        babylon_disp_ext[28] = p;
+                        babylon_disp_ext[29] = sz;
+                    }
+                    ++found;
+                }
+            }
+        }
+    }
+    static const uint32_t kPins[6] = {17u, 86u, 87u, 133u, 178u, 186u};
+    for (unsigned i = 0; i < 6; ++i) {
+        IOMemoryMap *pm = nullptr;
+        if (volatile uint32_t *g = babylonMapAligned(TB_TLMM_BASE + static_cast<uint64_t>(kPins[i]) * TB_GPIO_STRIDE, TB_GPIO_STRIDE, pm)) {
+            s[56 + i] = (g[0] & 0xffffu) | ((g[1] & 0xffffu) << 16);
+        }
+        if (pm) pm->release();
+    }
+    if (mdpMap) mdpMap->release();
+    if (d1Map) d1Map->release();
+    if (d0Map) d0Map->release();
+    if (ccMap) ccMap->release();
+    s[0] = 1u;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_cc[] __attribute__((section("__DATA_CONST,__const"))) =
+        "babylon disp snap: cc gdsc=%x ahb=%x mdp=%x p0/1=%x/%x b0/1=%x/%x e0/1=%x/%x\n";
+    static const char f_dsi[] __attribute__((section("__DATA_CONST,__const"))) =
+        "babylon disp snap: dsi0 ctrl=%x st=%x clk=%x/%x lane=%x | dsi1 ctrl=%x st=%x clk=%x/%x lane=%x\n";
+    static const char f_intf[] __attribute__((section("__DATA_CONST,__const"))) =
+        "babylon disp snap: i1 te=%x st=%x tc=%x ar=%x | i2 te=%x st=%x tc=%x ar=%x | p[%u] sz=%x a=%x str=%x p[%u] sz=%x a=%x str=%x\n";
+    static const char f_ctl[] __attribute__((section("__DATA_CONST,__const"))) =
+        "babylon disp snap: ctl0=%x/%x ctl1=%x/%x ctl2=%x/%x | gpio 17=%x 86=%x 87=%x 133=%x 178=%x 186=%x\n";
+    IOLog(f_cc, s[1], s[2], s[3], s[4], s[5], s[6], s[8], s[10], s[11]);
+    IOLog(f_dsi, s[13], s[14], s[15], s[16], s[17], s[21], s[22], s[23], s[24], s[25]);
+    IOLog(f_intf, s[28], s[29], s[30], s[31], s[32], s[33], s[34], s[35],
+          s[48], s[49], s[50], s[51], s[52], s[53], s[54], s[55]);
+    IOLog(f_ctl, s[36], s[37], s[39], s[40], s[42], s[43], s[56], s[57], s[58], s[59], s[60], s[61]);
+#pragma clang diagnostic pop
+}
+
+extern "C" int babylon_set_active_display(uint32_t mode);
+extern "C" int babylon_sensors_get_auto_fold(void);
+
+static void babylonFoldThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "babylon fold");
+    IOMemoryMap *map = nullptr;
+    volatile uint32_t *g17 = babylonMapAligned(TB_TLMM_BASE + 17ULL * TB_GPIO_STRIDE, TB_GPIO_STRIDE, map);
+    if (!g17) {thread_terminate(current_thread()); return;}
+    auto readClosed = [&]() -> uint32_t {
+        const uint32_t ctl = g17[0], io = g17[1];
+        babylon_fold_gpio = (ctl & 0xffffu) | ((io & 0xffffu) << 16);
+        return (io & 1u) == 0u ? 1u : 0u; // hall_key active-low: 0 = folded/closed, 1 = unfolded/open
+    };
+    uint32_t stable = readClosed(), pending = stable, streak = 0;
+    __atomic_store_n(&babylon_fold_closed, stable, __ATOMIC_RELEASE);
+#define LDP_DC __attribute__((section("__DATA_CONST,__const")))
+    static const char f_init[] LDP_DC = "babylon fold: initial %s (gpio17=0x%x)\n";
+    static const char f_chg[] LDP_DC = "babylon fold: %s (events=%u gpio17=0x%x)\n";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    IOLog(f_init, stable ? "CLOSED" : "OPEN", babylon_fold_gpio);
+    for (;;) {
+        IOSleep(50);
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) continue;
+        const uint32_t cur = readClosed();
+        if (cur == stable) {streak = 0; pending = stable; continue;}
+        if (cur != pending) {pending = cur; streak = 1; continue;}
+        if (++streak >= 2u) {
+            stable = cur;
+            streak = 0;
+            __atomic_store_n(&babylon_fold_closed, stable, __ATOMIC_RELEASE);
+            const uint32_t ev = babylon_fold_events + 1u;
+            babylon_fold_events = ev;
+            unsigned secMode = 0;
+            PE_parse_boot_argn("babylon-sec-off", &secMode, sizeof secMode);
+            if (secMode == 2u && babylon_disp_ext[22] != 0u && babylon_sensors_get_auto_fold()) {
+                const uint32_t wantMode = stable ? 1u : 0u;
+                if (__atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) != wantMode) {
+                    (void)babylon_set_active_display(wantMode);
+                }
+            }
+            IOLog(f_chg, stable ? "CLOSED" : "OPEN", ev, babylon_fold_gpio);
+        }
+    }
+#pragma clang diagnostic pop
+}
+
+static constexpr uint64_t kBabylonInnerFbPa = 0xb8000000ULL;
+static constexpr uint64_t kBabylonOuterFbFallbackPa = 0xb8fc9900ULL;
+static constexpr uint32_t kBabylonInnerW = 2160u, kBabylonInnerH = 1916u;
+static constexpr uint32_t kBabylonOuterW = 1080u, kBabylonOuterH = 2520u;
+static volatile uint32_t babylonOuterPipeReady = 0;
+
+static uint64_t babylonOuterFbPa() {
+    const uint32_t p2Sz = babylon_disp_ext[25];
+    const uint32_t p2Addr = babylon_disp_ext[26];
+    if (p2Sz == ((kBabylonOuterH << 16) | kBabylonOuterW) && p2Addr >= 0xb8000000u && p2Addr < 0xba000000u) {
+        return static_cast<uint64_t>(p2Addr);
+    }
+    return kBabylonOuterFbFallbackPa;
+}
+
+extern "C" uint64_t babylon_outer_fb_pa(void) { return babylonOuterFbPa(); }
+
+static uint32_t *babylonMapFbWc(uint64_t pa, uint64_t len, IOMemoryMap *&map) {
+    const uint64_t mask = static_cast<uint64_t>(PAGE_SIZE) - 1u;
+    const uint64_t off = pa & mask;
+    const uint64_t span = (len + off + mask) & ~mask;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa - off, span);
+    map = mem ? mem->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+    if (mem) mem->release();
+    return map ? reinterpret_cast<uint32_t *>(map->getVirtualAddress() + off) : nullptr;
+}
+
+static void babylonBlitOnce(const uint32_t *src, volatile uint32_t *outBase) {
+    // Exact 2:1 box-averaged downscale: 2160x1916 -> 1080x958 centered at y=781..1738 on 1080x2520 outer OLED.
+    volatile uint32_t *dst = outBase + 781u * kBabylonOuterW;
+    for (uint32_t y = 0; y < 958u; ++y) {
+        const uint64_t *r0 = reinterpret_cast<const uint64_t *>(src + (2u * y) * kBabylonInnerW);
+        const uint64_t *r1 = reinterpret_cast<const uint64_t *>(src + (2u * y + 1u) * kBabylonInnerW);
+        volatile uint32_t *d = dst + y * kBabylonOuterW;
+        for (uint32_t x = 0; x < kBabylonOuterW; ++x) {
+            const uint64_t p0 = r0[x], p1 = r1[x];
+            const uint32_t a = static_cast<uint32_t>(p0), b = static_cast<uint32_t>(p0 >> 32);
+            const uint32_t c = static_cast<uint32_t>(p1), e = static_cast<uint32_t>(p1 >> 32);
+            const uint32_t rb = (((a & 0x00ff00ffu) + (b & 0x00ff00ffu) + (c & 0x00ff00ffu) + (e & 0x00ff00ffu)) >> 2) & 0x00ff00ffu;
+            const uint32_t g  = (((a & 0x0000ff00u) + (b & 0x0000ff00u) + (c & 0x0000ff00u) + (e & 0x0000ff00u)) >> 2) & 0x0000ff00u;
+            d[x] = 0xff000000u | rb | g;
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" int native_legacy_set_outer_plugged(uint32_t plugged);
+extern "C" int native_legacy_set_main_plugged(uint32_t plugged);
+
+static volatile uint32_t babylon_clamshell_mode = 1u; // 0=off, 1=IOPMrootDomain clamshell, 2=gMainDisplay hotplug
+
+extern "C" uint32_t babylon_get_clamshell_mode(void) {
+    return __atomic_load_n(&babylon_clamshell_mode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int babylon_set_clamshell_mode(uint32_t mode) {
+    if (mode > 2u) return -22;
+    __atomic_store_n(&babylon_clamshell_mode, mode, __ATOMIC_RELEASE);
+    return 0;
+}
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void babylon_root_set_clamshell_sleep_disable(IOPMrootDomain *root, bool disable, uint32_t bitmask)
+    __asm__("__ZN14IOPMrootDomain24setClamShellSleepDisableEbj");
+#endif
+
+static bool babylonSetRootClamshell(bool closed) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) return false;
+    // Private bit 0x10 (outside Internal=0x01 and Powerd=0x02): guarantees shouldSleepOnClamshellClosed(),
+    // shouldSleepOnRTCAlarmWake(), and checkSystemCanSustainFullWake() never sleep on battery.
+    static constexpr uint32_t kBabylonClamshellSleepDisableBit = 0x10u;
+    static constexpr uint32_t kSetValue = 1u << 16;
+    babylon_root_set_clamshell_sleep_disable(root, true, kBabylonClamshellSleepDisableBit);
+    root->receivePowerNotification(closed ? kIOPMClamshellClosed : (kIOPMClamshellOpened | kSetValue));
+    static const char f_cl[] LDP_DC = "babylon clamshell: rootDomain %s (sleepDisableMask|=0x10)\n";
+    static const char s_cl[] LDP_DC = "closed";
+    static const char s_op[] LDP_DC = "open";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    IOLog(f_cl, closed ? s_cl : s_op);
+#pragma clang diagnostic pop
+    return true;
+#else
+    (void)closed;
+    return false;
+#endif
+}
+
+static IOLock *volatile gBabylonClamshellLock = nullptr;
+static uint32_t gAppliedInnerHidden = 0; // 0=visible, 1=IOPMrootDomain closed, 2=gMainDisplay unplugged
+static uint64_t gOuterPluggedAtUs = 0;
+static uint64_t gInnerRestoredAtUs = 0;
+
+static void babylonRestoreInnerDisplaySync() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowUs = ns / 1000ULL;
+    IOLock *lk = babylonLazyLock(&gBabylonClamshellLock);
+    if (lk) IOLockLock(lk);
+    if (gAppliedInnerHidden != 0u) {
+        bool restored = false;
+        if (gAppliedInnerHidden == 1u) {
+            restored = babylonSetRootClamshell(false);
+        } else if (gAppliedInnerHidden == 2u) {
+            restored = (native_legacy_set_main_plugged(1u) == 0);
+        }
+        if (restored) {
+            gAppliedInnerHidden = 0u;
+            gInnerRestoredAtUs = nowUs;
+            gOuterPluggedAtUs = nowUs;
+        }
+    }
+    if (lk) IOLockUnlock(lk);
+}
+
+static void babylonOuterBlitThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "babylon outer-fb");
+    IOMemoryMap *inMap = nullptr, *outMap = nullptr;
+    const uint32_t *src = nullptr;
+    volatile uint32_t *outBase = nullptr;
+    bool cleared = false;
+    uint32_t appliedPlugged = 0;
+    uint64_t unplugPendingSinceUs = 0;
+    for (;;) {
+        const uint32_t mode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+        const uint32_t clamCfg = __atomic_load_n(&babylon_clamshell_mode, __ATOMIC_ACQUIRE);
+        const uint32_t wantPlugged = (mode == 1u || mode == 3u) ? 1u : 0u;
+        const uint32_t wantInnerHidden = (mode == 1u && (clamCfg == 1u || clamCfg == 2u)) ? clamCfg : 0u;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const uint64_t nowUs = ns / 1000ULL;
+        IOLock *clLock = babylonLazyLock(&gBabylonClamshellLock);
+
+        // Step A (make-before-break): always bring outer online before hiding inner.
+        if (wantPlugged == 1u && appliedPlugged == 0u) {
+            unplugPendingSinceUs = 0;
+            if (native_legacy_set_outer_plugged(1u) == 0) {
+                appliedPlugged = 1u;
+                if (clLock) IOLockLock(clLock);
+                gOuterPluggedAtUs = nowUs;
+                if (clLock) IOLockUnlock(clLock);
+                __atomic_store_n(&babylon_outer_native, 1u, __ATOMIC_RELEASE);
+            }
+        }
+
+        // Step B: reconcile inner hidden state cleanly (always restore old mode before switching or unfolding).
+        uint32_t appliedInnerHidden = 0;
+        uint64_t innerRestoredAtUs = 0;
+        if (clLock) IOLockLock(clLock);
+        if (gAppliedInnerHidden != 0u && gAppliedInnerHidden != wantInnerHidden) {
+            bool restored = false;
+            if (gAppliedInnerHidden == 1u) {
+                restored = babylonSetRootClamshell(false);
+            } else if (gAppliedInnerHidden == 2u) {
+                restored = (native_legacy_set_main_plugged(1u) == 0);
+            }
+            if (restored) {
+                gAppliedInnerHidden = 0u;
+                gInnerRestoredAtUs = nowUs;
+                gOuterPluggedAtUs = nowUs; // settle window before applying an alternate hide mode (1 <-> 2)
+            }
+        } else if (gAppliedInnerHidden == 0u && wantInnerHidden != 0u) {
+            if (appliedPlugged == 1u && nowUs >= gOuterPluggedAtUs + 80000ULL) {
+                if (wantInnerHidden == 1u) {
+                    if (babylonSetRootClamshell(true)) gAppliedInnerHidden = 1u;
+                } else if (wantInnerHidden == 2u) {
+                    if (native_legacy_set_main_plugged(0u) == 0) gAppliedInnerHidden = 2u;
+                }
+            }
+        }
+        appliedInnerHidden = gAppliedInnerHidden;
+        innerRestoredAtUs = gInnerRestoredAtUs;
+        if (clLock) IOLockUnlock(clLock);
+
+        // Step C (make-before-break): unplug outer only after inner is restored + grace window
+        // (150 ms with kernel clamshell/hotplug, 500 ms when clamshell=0 for userspace re-enable).
+        if (wantPlugged == 0u && appliedPlugged == 1u) {
+            if (appliedInnerHidden == 0u) {
+                if (unplugPendingSinceUs == 0u) unplugPendingSinceUs = nowUs;
+                const uint64_t readyBase = (innerRestoredAtUs > unplugPendingSinceUs) ? innerRestoredAtUs : unplugPendingSinceUs;
+                const uint64_t unplugGraceUs = (clamCfg != 0u) ? 150000ULL : 500000ULL;
+                if (nowUs >= readyBase + unplugGraceUs) {
+                    if (native_legacy_set_outer_plugged(0u) == 0) {
+                        appliedPlugged = 0u;
+                        __atomic_store_n(&babylon_outer_native, 0u, __ATOMIC_RELEASE);
+                        cleared = false;
+                        unplugPendingSinceUs = 0u;
+                    }
+                }
+            } else {
+                unplugPendingSinceUs = 0u;
+            }
+        } else {
+            unplugPendingSinceUs = 0u;
+        }
+        if (mode != 2u || appliedPlugged != 0u || (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))) {
+            const bool transitioning = (wantPlugged != appliedPlugged) || (wantInnerHidden != appliedInnerHidden);
+            IOSleep(transitioning ? 20u : 60u);
+            continue;
+        }
+        if (!src) src = babylonMapFbWc(kBabylonInnerFbPa, kBabylonInnerW * kBabylonInnerH * 4u, inMap);
+        if (!outBase) outBase = babylonMapFbWc(babylonOuterFbPa(), kBabylonOuterW * kBabylonOuterH * 4u, outMap);
+        if (!src || !outBase) { IOSleep(200); continue; }
+        if (!cleared) {
+            // Clear top (0..780) and bottom (1739..2519) letterbox bars to pure black using explicit 32-bit stores.
+            const uint32_t topPx = 781u * kBabylonOuterW;
+            const uint32_t botStart = (781u + 958u) * kBabylonOuterW;
+            const uint32_t totalPx = kBabylonOuterW * kBabylonOuterH;
+            for (uint32_t i = 0; i < topPx; ++i) outBase[i] = 0xff000000u;
+            for (uint32_t i = botStart; i < totalPx; ++i) outBase[i] = 0xff000000u;
+            cleared = true;
+            __atomic_store_n(&babylonOuterPipeReady, 1u, __ATOMIC_RELEASE);
+            babylon_disp_ext[30] = (babylon_disp_ext[24] & 0xffu) | (1u << 16);
+        }
+        babylonBlitOnce(src, outBase);
+        babylon_disp_ext[31] = babylon_disp_ext[31] + 1u;
+        IOSleep(33);
+    }
+}
+
+extern "C" uint32_t babylon_oled_current_dbv(void);
+extern "C" void babylon_backlight_on_inner_active(void);
+extern "C" void native_legacy_direct_set_fold_bypass(uint32_t bypass);
+extern "C" void native_legacy_outer_direct_set_fold_bypass(uint32_t bypass);
+extern "C" void native_legacy_direct_set_mirror_bypass(uint32_t bypass);
+extern "C" void sheng_dpu9_reset_layout(void);
+extern "C" volatile uint32_t native_legacy_panel_off;
+extern "C" { volatile uint32_t native_external_display_active = 0; }
+
+static IOLock *gBabylonUlpsLock;
+static IOLock *gBabylonUlpsHwLock;
+static BabylonOledUlpsFsm gBabylonUlpsFsm;
+static bool gBabylonUlpsInited;
+
+static uint64_t babylonNowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
+
+static uint64_t babylonPanelDsiBase(int panel) {
+    return (panel == BABYLON_PANEL_OUTER_DSI1) ? SHENG_DISP_DSI1_BASE : SHENG_DISP_DSI0_BASE;
+}
+
+static bool babylonDsiClocksUp(volatile uint32_t *cc) {
+    if (!cc) return false;
+    return sheng_disp_mmio_clocks_ready(cc[SHENG_DISP_CC_MDSS_GDSC / 4], cc[SHENG_DISP_CC_AHB_CBCR / 4]) &&
+           sheng_disp_cbcr_is_running(cc[SHENG_DISP_CC_MDP_CBCR / 4]);
+}
+
+static bool babylonDsiEnterUlpsHw(uint64_t dsiBase) {
+    IOMemoryMap *ccMap = nullptr, *dsiMap = nullptr;
+    bool ok = false;
+    if (volatile uint32_t *cc = babylonMapAligned(SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE, ccMap)) {
+        if (babylonDsiClocksUp(cc)) {
+            if (volatile uint32_t *dsi = babylonMapAligned(dsiBase, 0x1000u, dsiMap)) {
+                const uint32_t cur = dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4];
+                dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4] = babylon_dsi_lane_ctrl_enter(cur);
+                __asm__ volatile("dsb sy" ::: "memory");
+                for (unsigned i = 0; i < 100u; ++i) {
+                    const uint32_t st = dsi[BABYLON_DSI_LANE_STATUS_RAW_OFF / 4];
+                    if (babylon_dsi_lanes_in_ulps(st)) { ok = true; break; }
+                    IODelay(100);
+                }
+                if (!ok) {
+                    // Fail-safe abort: never leave partial ULPS request asserted.
+                    dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4] = babylon_dsi_lane_ctrl_exit(cur);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    IODelay(1200);
+                    dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4] = babylon_dsi_lane_ctrl_clear(cur);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+            }
+        }
+    }
+    if (dsiMap) dsiMap->release();
+    if (ccMap) ccMap->release();
+    return ok;
+}
+
+static bool babylonDsiExitUlpsHw(uint64_t dsiBase) {
+    IOMemoryMap *ccMap = nullptr, *dsiMap = nullptr;
+    bool ok = false;
+    if (volatile uint32_t *cc = babylonMapAligned(SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE, ccMap)) {
+        if (babylonDsiClocksUp(cc)) {
+            if (volatile uint32_t *dsi = babylonMapAligned(dsiBase, 0x1000u, dsiMap)) {
+                const uint32_t cur = dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4];
+                dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4] = babylon_dsi_lane_ctrl_exit(cur);
+                __asm__ volatile("dsb sy" ::: "memory");
+                IODelay(1200);
+                dsi[BABYLON_DSI_LANE_CTRL_RAW_OFF / 4] = babylon_dsi_lane_ctrl_clear(cur);
+                __asm__ volatile("dsb sy" ::: "memory");
+                IODelay(200);
+                for (unsigned i = 0; i < 50u; ++i) {
+                    const uint32_t st = dsi[BABYLON_DSI_LANE_STATUS_RAW_OFF / 4];
+                    if (babylon_dsi_lanes_exited_ulps(st)) { ok = true; break; }
+                    IODelay(100);
+                }
+            }
+        }
+    }
+    if (dsiMap) dsiMap->release();
+    if (ccMap) ccMap->release();
+    return ok;
+}
+
+static bool babylonPanelSleepEnterHw(int panel) {
+    const uint64_t base = babylonPanelDsiBase(panel);
+    if (!babylonSendDsiShort(base, SHENG_MIPI_DCS_SET_DISPLAY_OFF)) return false;
+    IOSleep(35);
+    if (!babylonSendDsiShort(base, SHENG_MIPI_DCS_ENTER_SLEEP_MODE)) return false;
+    IOSleep(120);
+    return babylonDsiEnterUlpsHw(base);
+}
+
+static bool babylonPanelSleepExitHw(int panel) {
+    const uint64_t base = babylonPanelDsiBase(panel);
+    (void)babylonDsiExitUlpsHw(base);
+    (void)babylonSendDsiShort(base, SHENG_MIPI_DCS_EXIT_SLEEP_MODE);
+    IOSleep(120);
+    const bool onOk = babylonSendDsiShort(base, SHENG_MIPI_DCS_SET_DISPLAY_ON);
+    (void)babylonSendDsiDbv(base, static_cast<uint16_t>(babylon_oled_current_dbv()));
+    return onOk;
+}
+
+static void babylonUlpsEnsureAwake(int panel) {
+    if (!gBabylonUlpsLock || !gBabylonUlpsHwLock || (panel != 0 && panel != 1)) return;
+    IOLockLock(gBabylonUlpsHwLock);
+    IOLockLock(gBabylonUlpsLock);
+    const bool needExit = gBabylonUlpsInited && gBabylonUlpsFsm.panel_state[panel] != BABYLON_ULPS_STATE_AWAKE;
+    IOLockUnlock(gBabylonUlpsLock);
+    if (needExit) {
+        const bool ok = babylonPanelSleepExitHw(panel);
+        IOLockLock(gBabylonUlpsLock);
+        babylon_ulps_fsm_record(&gBabylonUlpsFsm, panel, BABYLON_ULPS_ACT_EXIT, ok ? 1 : 0);
+        IOLockUnlock(gBabylonUlpsLock);
+    }
+    IOLockUnlock(gBabylonUlpsHwLock);
+}
+
+static void babylonUlpsThread(void *, wait_result_t) {
+    for (;;) {
+        IOSleep(200);
+        if (!gBabylonUlpsLock || !gBabylonUlpsHwLock) continue;
+        for (int p = 0; p < BABYLON_PANEL_COUNT; ++p) {
+            IOLockLock(gBabylonUlpsHwLock);
+            // Re-sample live display/panel_off state after acquiring HW lock so a concurrent
+            // fold-switch or power-key wake can never race with a stale ENTER sequence.
+            const uint32_t disp = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+            const int off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+            const uint64_t nowMs = babylonNowMs();
+            IOLockLock(gBabylonUlpsLock);
+            const BabylonUlpsAction act = babylon_ulps_fsm_plan(&gBabylonUlpsFsm, p, disp, off, nowMs, 0);
+            IOLockUnlock(gBabylonUlpsLock);
+            if (act == BABYLON_ULPS_ACT_ENTER) {
+                const bool ok = babylonPanelSleepEnterHw(p);
+                IOLockLock(gBabylonUlpsLock);
+                babylon_ulps_fsm_record(&gBabylonUlpsFsm, p, act, ok ? 1 : 0);
+                IOLockUnlock(gBabylonUlpsLock);
+            } else if (act == BABYLON_ULPS_ACT_EXIT) {
+                const bool ok = babylonPanelSleepExitHw(p);
+                IOLockLock(gBabylonUlpsLock);
+                babylon_ulps_fsm_record(&gBabylonUlpsFsm, p, act, ok ? 1 : 0);
+                IOLockUnlock(gBabylonUlpsLock);
+            }
+            IOLockUnlock(gBabylonUlpsHwLock);
+        }
+    }
+}
+
+extern "C" void babylon_ulps_wake_active(void) {
+    const uint32_t disp = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+    if (disp == BABYLON_DISP_INNER || disp >= BABYLON_DISP_BOTH) babylonUlpsEnsureAwake(BABYLON_PANEL_INNER_DSI0);
+    if (disp == BABYLON_DISP_OUTER || disp >= BABYLON_DISP_BOTH) babylonUlpsEnsureAwake(BABYLON_PANEL_OUTER_DSI1);
+}
+
+extern "C" int babylon_display_is_sleep_paced(void) {
+    const int off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+    if (!off) return 0;
+    if (!gBabylonUlpsLock || !gBabylonUlpsInited) return 1;
+    IOLockLock(gBabylonUlpsLock);
+    const uint64_t since = gBabylonUlpsFsm.panel_off_since_ms;
+    IOLockUnlock(gBabylonUlpsLock);
+    return babylon_lockscreen_grace_elapsed(since, babylonNowMs(), 0);
+}
+
+extern "C" int babylon_ulps_set_enabled(int on) {
+    if (!gBabylonUlpsLock) return -19;
+    IOLockLock(gBabylonUlpsLock);
+    gBabylonUlpsFsm.enabled = on ? 1u : 0u;
+    IOLockUnlock(gBabylonUlpsLock);
+    if (!on) {
+        babylonUlpsEnsureAwake(BABYLON_PANEL_INNER_DSI0);
+        babylonUlpsEnsureAwake(BABYLON_PANEL_OUTER_DSI1);
+    }
+    return 0;
+}
+
+extern "C" size_t babylon_ulps_format_status(char *out, size_t cap) {
+    BabylonOledUlpsFsm snap;
+    if (!gBabylonUlpsLock || !gBabylonUlpsInited) {
+        babylon_ulps_fsm_init(&snap, 0u);
+        return babylon_ulps_fsm_format(&snap, out, cap);
+    }
+    IOLockLock(gBabylonUlpsLock);
+    snap = gBabylonUlpsFsm;
+    IOLockUnlock(gBabylonUlpsLock);
+    return babylon_ulps_fsm_format(&snap, out, cap);
+}
+
+extern "C" int babylon_set_active_display(uint32_t mode) {
+    if (mode > 3u) return -22;
+    const uint32_t prev = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&babylon_active_display, mode, __ATOMIC_RELEASE);
+    if (mode == 0u) {
+        // Synchronously reopen Clamshell/inner display before relighting DSI0 so CoreBrightness/wakeFired cannot push stale DBV=0.
+        babylonRestoreInnerDisplaySync();
+        // Return outer VIG2 to boot FB (0xb8fc9900/0x10e0) and wait for CTL1_FLUSH latch while DSI1 TE is still alive (before DCS 0x28).
+        native_legacy_outer_direct_set_fold_bypass(1u);
+        (void)babylonSendDsiShort(SHENG_DISP_DSI1_BASE, SHENG_MIPI_DCS_SET_DISPLAY_OFF);
+        babylonUlpsEnsureAwake(BABYLON_PANEL_INNER_DSI0);
+        if (prev != 0u) {
+            (void)babylonSendDsiShort(SHENG_DISP_DSI0_BASE, SHENG_MIPI_DCS_SET_DISPLAY_ON);
+        }
+        (void)babylonSendDsiDbv(SHENG_DISP_DSI0_BASE, static_cast<uint16_t>(babylon_oled_current_dbv()));
+        babylon_backlight_on_inner_active();
+        native_legacy_direct_set_mirror_bypass(0u);
+        native_legacy_direct_set_fold_bypass(0u);
+        sheng_dpu9_reset_layout();
+    } else if (mode == 1u) {
+        // Return inner VIG0/VIG1 to boot FB and wait for CTL0_FLUSH latch while DSI0 TE is still alive (before DCS 0x28).
+        native_legacy_direct_set_fold_bypass(1u);
+        (void)babylonSendDsiShort(SHENG_DISP_DSI0_BASE, SHENG_MIPI_DCS_SET_DISPLAY_OFF);
+        babylonUlpsEnsureAwake(BABYLON_PANEL_OUTER_DSI1);
+        (void)babylonSendDsiShort(SHENG_DISP_DSI1_BASE, SHENG_MIPI_DCS_SET_DISPLAY_ON);
+        (void)babylonSendDsiDbv(SHENG_DISP_DSI1_BASE, static_cast<uint16_t>(babylon_oled_current_dbv()));
+        native_legacy_direct_set_mirror_bypass(0u);
+        native_legacy_outer_direct_set_fold_bypass(0u);
+    } else {
+        // Mirror / both: bypass direct scanout on both screens so inner/outer use 0xb8000000 / 0xb8fc9900 for babylonOuterBlitThread.
+        native_legacy_direct_set_mirror_bypass(1u);
+        native_legacy_direct_set_fold_bypass(0u);
+        native_legacy_outer_direct_set_fold_bypass(0u);
+        babylonUlpsEnsureAwake(BABYLON_PANEL_INNER_DSI0);
+        babylonUlpsEnsureAwake(BABYLON_PANEL_OUTER_DSI1);
+        if (prev == 1u) (void)babylonSendDsiShort(SHENG_DISP_DSI0_BASE, SHENG_MIPI_DCS_SET_DISPLAY_ON);
+        (void)babylonSendDsiShort(SHENG_DISP_DSI1_BASE, SHENG_MIPI_DCS_SET_DISPLAY_ON);
+        (void)babylonSendDsiDbv(SHENG_DISP_DSI1_BASE, static_cast<uint16_t>(babylon_oled_current_dbv()));
+    }
+    babylon_disp_ext[23] = babylon_disp_ext[23] + 1u;
+    return 0;
+}
+
+extern "C" void babylon_set_outer_native(uint32_t on) {
+    __atomic_store_n(&babylon_outer_native, on ? 1u : 0u, __ATOMIC_RELEASE);
+    (void)babylon_set_active_display(on ? 1u : 0u);
+}
+
+extern "C" void babylon_read_all_gpios(uint32_t out[7]) {
+    for (unsigned w = 0; w < 7u; ++w) out[w] = 0u;
+    IOMemoryMap *m = nullptr;
+    if (volatile uint32_t *tlmm = babylonMapAligned(TB_TLMM_BASE, 210u * TB_GPIO_STRIDE, m)) {
+        for (unsigned g = 0; g < 210u; ++g) {
+            if (g >= 32u && g <= 39u) continue; // skip secure/reserved TZ GPIOs
+            const uint32_t io = tlmm[(g * TB_GPIO_STRIDE + 4u) / 4];
+            if (io & 1u) out[g >> 5] |= (1u << (g & 31u));
+        }
+    }
+    if (m) m->release();
+}
+
+static void babylonStartFoldMonitor() {
+    // Safe default OFF until live hardware validation; opt in via babylon-ulps=1 or kern.unixnu_babylon_ulps=1.
+    unsigned ulpsOn = 0;
+    PE_parse_boot_argn("babylon-ulps", &ulpsOn, sizeof ulpsOn);
+    if (!gBabylonUlpsLock) gBabylonUlpsLock = IOLockAlloc();
+    if (!gBabylonUlpsHwLock) gBabylonUlpsHwLock = IOLockAlloc();
+    if (gBabylonUlpsLock && gBabylonUlpsHwLock && !gBabylonUlpsInited) {
+        IOLockLock(gBabylonUlpsLock);
+        babylon_ulps_fsm_init(&gBabylonUlpsFsm, ulpsOn != 0u ? 1u : 0u);
+        gBabylonUlpsInited = true;
+        IOLockUnlock(gBabylonUlpsLock);
+        thread_t ulpsTh = nullptr;
+        if (kernel_thread_start(babylonUlpsThread, nullptr, &ulpsTh) == KERN_SUCCESS) thread_deallocate(ulpsTh);
+    }
+    unsigned enabled = 1;
+    PE_parse_boot_argn("babylon-fold", &enabled, sizeof enabled);
+    if (enabled != 1) return;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(babylonFoldThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(babylonOuterBlitThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+// babylon (Xiaomi MIX Fold 3): inner display uses DSI0 (GPIO 133, ldob10/11/13); outer OLED uses DSI1
+// (0xae96000), reset GPIO 178, and VDDD enable GPIO 186.
+//   babylon-sec-off=1: hard power-off (disable DSI1 engines, drive GPIO 178/186 LOW).
+//   babylon-sec-off=2: clean MIPI DCS 0x28 Display OFF over DSI1 (preserves DSI1 PHY/panel init for
+//                      instant fold-switch wake; automatically falls back to mode 1 if DCS fails).
+static void babylonDisableSecondaryPanel() {
+    unsigned off = 0;
+    if (!PE_parse_boot_argn("babylon-sec-off", &off, sizeof off) || (off != 1u && off != 2u)) return;
+    if (off == 2u) {
+        if (babylonSendDsiShort(SHENG_DISP_DSI1_BASE, SHENG_MIPI_DCS_SET_DISPLAY_OFF)) {
+            babylon_disp_ext[22] = 1u;
+            babylon_disp_snap[62] = 2u;
+            static const char m_ok[] LDP_DC = "babylon sec-panel standby: DSI1 DCS 0x28 OK (PHY kept warm for fold switch)\n";
+            IOLog("%s", m_ok);
+            return;
+        }
+        static const char m_fail[] LDP_DC = "babylon sec-panel standby: DSI1 DCS 0x28 failed, falling back to hard off\n";
+        IOLog("%s", m_fail);
+    }
+    uint32_t dsi1Before = 0, dsi1After = 0, rstBefore = 0, vdddBefore = 0;
+    IOMemoryMap *ccMap = nullptr, *dsiMap = nullptr, *rstMap = nullptr, *vdddMap = nullptr;
+    if (volatile uint32_t *cc = babylonMapAligned(SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE, ccMap)) {
+        const uint32_t gdsc = cc[SHENG_DISP_CC_MDSS_GDSC / 4];
+        const uint32_t ahb = cc[SHENG_DISP_CC_AHB_CBCR / 4];
+        const uint32_t mdp = cc[SHENG_DISP_CC_MDP_CBCR / 4];
+        if (sheng_disp_mmio_clocks_ready(gdsc, ahb) && sheng_disp_cbcr_is_running(mdp)) {
+            if (volatile uint32_t *dsi1 = babylonMapAligned(SHENG_DISP_DSI1_BASE, 0x1000u, dsiMap)) {
+                const uint32_t ctrlOff = sheng_dsi_reg_off(SHENG_DSI_XML_CTRL) / 4;
+                dsi1Before = dsi1[ctrlOff];
+                if (dsi1Before & SHENG_DSI_CTRL_ENGINES_MASK) {
+                    dsi1[ctrlOff] = dsi1Before & ~SHENG_DSI_CTRL_ENGINES_MASK;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                dsi1After = dsi1[ctrlOff];
+            }
+        }
+    }
+    if (volatile uint32_t *rst = babylonMapAligned(TB_TLMM_BASE + 178ULL * TB_GPIO_STRIDE, TB_GPIO_STRIDE, rstMap)) {
+        rstBefore = rst[1];
+        rst[1] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        rst[0] = (1u << 9);
+        rst[1] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    IOSleep(15);
+    if (volatile uint32_t *vddd = babylonMapAligned(TB_TLMM_BASE + 186ULL * TB_GPIO_STRIDE, TB_GPIO_STRIDE, vdddMap)) {
+        vdddBefore = vddd[1];
+        vddd[1] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        vddd[0] = (1u << 9);
+        vddd[1] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if (vdddMap) vdddMap->release();
+    if (rstMap) rstMap->release();
+    if (dsiMap) dsiMap->release();
+    if (ccMap) ccMap->release();
+    babylon_disp_snap[62] = 1u;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_off[] LDP_DC = "babylon sec-panel off: dsi1_ctrl=0x%x->0x%x rst178=0x%x->0 vddd186=0x%x->0\n";
+    IOLog(f_off, dsi1Before, dsi1After, rstBefore, vdddBefore);
+#pragma clang diagnostic pop
+}
 static void finishUnitScalePolicy(bool keep) {
     if(unitScaleChosen && !keep) {
         if(unitScaleAdded)unitScaleChosen->removeProperty("display-scale");
@@ -119,10 +976,13 @@ bool native_legacy_prepare_scanout(void) {
 __attribute__((noinline)) void native_legacy_display_checkpoint(void) {
     __asm__ volatile("" ::: "memory");
     if(native_legacy_stage==10)return;
-    IOLog("NativeLegacyDisplay: not published: stage %u meta %d init %u surface %d/%u probe %u start %u dt %u scale %d\n",
-          native_legacy_stage,native_legacy_meta_status,native_legacy_init_result,native_legacy_surface_status,
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_np[] LDP_DC = "NativeLegacyDisplay: not published: stage %u meta %d init %u surface %d/%u probe %u start %u dt %u scale %d\n";
+    IOLog(f_np, native_legacy_stage,native_legacy_meta_status,native_legacy_init_result,native_legacy_surface_status,
           native_legacy_surface_found,native_legacy_probe_match,native_legacy_start_result,native_legacy_dt_attached,
           native_legacy_unit_scale_status);
+#pragma clang diagnostic pop
 }
 __attribute__((noinline)) void native_legacy_gop_mapping_checkpoint(void) {__asm__ volatile("" ::: "memory");}
 __attribute__((noinline)) void native_legacy_client_checkpoint(void) {__asm__ volatile("" ::: "memory");}
@@ -191,8 +1051,13 @@ void native_legacy_frame_observed(unsigned kind,uint64_t count,uint64_t minx,uin
         native_legacy_frame_stats[n][3]=maxx;native_legacy_frame_stats[n][4]=maxy;
     }
     native_legacy_frame_count=n+1;
-    if(n<NATIVE_LEGACY_FRAMES)
-        printf("sheng-fb: frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n",n,kind,count,minx,miny,maxx,maxy);
+    if(n<NATIVE_LEGACY_FRAMES) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+        static const char f_frm[] LDP_DC = "sheng-fb: frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n";
+        printf(f_frm,n,kind,count,minx,miny,maxx,maxy);
+#pragma clang diagnostic pop
+    }
 }
 volatile uint32_t native_legacy_frame_colors[8][4];
 volatile uint64_t native_legacy_frame_color_counts[8][4],native_legacy_frame_color_other[8];
@@ -227,9 +1092,13 @@ extern "C" unsigned native_legacy_swap_timeline(char *out,unsigned cap) {
     for(uint32_t i=first;i<total && at+90<cap;++i) {
         const SwapEvent &e=swapEvents[i%64];
         uint64_t previous=i>first?swapEvents[(i-1)%64].submitted:e.submitted;
-        at+=snprintf(out+at,cap-at,"W%u t=%llu.%03llus +%llums offer=%lldms done=%lldms\n",e.number,(unsigned long long)(e.submitted/1000000),
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+        static const char f_tl[] LDP_DC = "W%u t=%llu.%03llus +%llums offer=%lldms done=%lldms\n";
+        at+=snprintf(out+at,cap-at,f_tl,e.number,(unsigned long long)(e.submitted/1000000),
             (unsigned long long)((e.submitted/1000)%1000),(unsigned long long)((e.submitted-previous)/1000),
             e.offered?(long long)((e.offered-e.submitted)/1000):-1LL,e.done?(long long)((e.done-e.submitted)/1000):-1LL);
+#pragma clang diagnostic pop
     }
     return at;
 }
@@ -255,17 +1124,25 @@ extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_impor
 // float, refused for their format with the last such format, and the frames' paths: fetched by the display pipes, copied by the GPU client
 // (8-bit/half float), converted by the CPU (8-bit/half float).
 extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
-    unsigned at=(unsigned)snprintf(out,cap,"prepare calls=%u failures=%u retried=%u max_attempts=%u waited_ms=%llu vsync hz=%u sent=%llu arms=%llu idle=%llu late=%llu start=%llu refresh=%llu",
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_prep[] __attribute__((section("__DATA_CONST,__const"))) =
+        "prepare calls=%u failures=%u retried=%u max_attempts=%u waited_ms=%llu vsync hz=%u sent=%llu arms=%llu idle=%llu late=%llu start=%llu refresh=%llu";
+    static const char f_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        " fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u";
+    unsigned at=(unsigned)snprintf(out,cap,f_prep,
         native_legacy_prepare_calls,native_legacy_prepare_failures,native_legacy_prepare_retried,native_legacy_prepare_max_attempts,
         (unsigned long long)(native_legacy_prepare_wait_us/1000),vsyncHz,(unsigned long long)vsyncEvents[1],(unsigned long long)vsyncEvents[0],
         (unsigned long long)vsyncEvents[2],(unsigned long long)vsyncEvents[3],(unsigned long long)vsyncEvents[4],(unsigned long long)vsyncEvents[5]);
     if(&native_legacy_formats && at<cap) {
         const volatile uint32_t *f=native_legacy_formats;
-        at+=(unsigned)snprintf(out+at,cap-at," fmt %u/%u/%u no %u:%08x direct %u gpu %u/%u cpu %u/%u",f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
+        at+=(unsigned)snprintf(out+at,cap-at,f_fmt,f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9]);
     }
+#pragma clang diagnostic pop
     return at;
 }
 extern "C" void sheng_backlight_display(bool on) __attribute__((weak_import));   // AppleARMBacklight.cpp
+extern "C" volatile uint32_t native_legacy_panel_off;
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
@@ -275,7 +1152,11 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
     const enum lid_display_state display=lid_display_from_swap(accepted,reason);
-    if(display!=LidDisplaySame && sheng_backlight_display)sheng_backlight_display(display==LidDisplayOn);
+    if(display!=LidDisplaySame && sheng_backlight_display) {
+        if(display==LidDisplayOn || __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u) {
+            sheng_backlight_display(display==LidDisplayOn);
+        }
+    }
 }
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
@@ -285,7 +1166,11 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
     if(native_legacy_copy_n<=32) {
         uint64_t frequency;__asm__ volatile("mrs %0, cntfrq_el0":"=r"(frequency));
-        printf("sheng-fb: copy %u: %llu bytes in %llu us\n",(unsigned)native_legacy_copy_n,bytes,frequency?ticks*1000000/frequency:0);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+        static const char f_cp[] LDP_DC = "sheng-fb: copy %u: %llu bytes in %llu us\n";
+        printf(f_cp,(unsigned)native_legacy_copy_n,bytes,frequency?ticks*1000000/frequency:0);
+#pragma clang diagnostic pop
     }
 }
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
@@ -293,8 +1178,12 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
     if(status!=kIOReturnSuccess && boot_progress_stage) {
-        char message[120];snprintf(message,sizeof(message),"DISPLAY COPY FAILED status=%08x prepare=%u tries=%u",
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+        static const char f_dc[] LDP_DC = "DISPLAY COPY FAILED status=%08x prepare=%u tries=%u";
+        char message[120];snprintf(message,sizeof(message),f_dc,
           (unsigned)status,native_legacy_prepare_reason,native_legacy_prepare_attempts);
+#pragma clang diagnostic pop
         boot_progress_stage(message);
     }
 }
@@ -750,6 +1639,59 @@ void native_legacy_display_late_probe(void) {
                                 else {if(handoffAttached)handoff->detach(home);OSSafeReleaseNULL(handoff);}
                             }
                         }
+                        babylonSnapshotDisplay();
+                        babylonDisableSecondaryPanel();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                        {
+                            // Register a 2nd independent NativeLegacyDisplay (isMainDisplay() == false) for the
+                            // 1080x2520 outer OLED @ 0xb8fc9900; starts unplugged and hotplugs on demand.
+                            IOService *outerNub = new IOService;
+                            IOService *outerDisp = native_legacy_display_allocate();
+                            if (outerNub && outerDisp && outerNub->init() && outerDisp->init()) {
+                                outerDisp->setProperty("external", kOSBooleanTrue);
+                                outerNub->setName("NativeOuterFramebuffer");
+                                outerNub->setProperty("babylon-outer-display", kOSBooleanTrue);
+                                const uint32_t outerDpi = 420u;
+                                if (OSData *op = OSData::withBytes(&outerDpi, sizeof outerDpi)) {
+                                    outerNub->setProperty("dot-pitch", op);
+                                    op->release();
+                                }
+                                bool oNubAtt = outerNub->attach(parent);
+                                bool oNubSt = oNubAtt && outerNub->start(parent);
+                                bool oDtAtt = false;
+                                if (oNubSt && displayTreeParent) {
+                                    const char type[] = "display-subsystem";
+                                    if (OSData *dt = OSData::withBytes(type, sizeof type)) {
+                                        if (outerNub->setProperty("device_type", dt)) {
+                                            outerNub->setName("gop-display-outer", gIODTPlane);
+                                            oDtAtt = outerNub->attachToParent(displayTreeParent, gIODTPlane);
+                                        }
+                                        dt->release();
+                                    }
+                                }
+                                SInt32 oScore = 0;
+                                bool oAtt = oDtAtt && outerDisp->probe(outerNub, &oScore) == outerDisp && outerDisp->attach(outerNub);
+                                bool oSt = oAtt && outerDisp->start(outerNub);
+                                static const char f_out[] LDP_DC = "babylon outer-display: nub=%d dt=%d start=%d\n";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+                                IOLog(f_out, oNubSt, oDtAtt, oSt);
+#pragma clang diagnostic pop
+                                if (!oSt) {
+                                    if (oAtt) outerDisp->detach(outerNub);
+                                    if (oDtAtt) outerNub->detachFromParent(displayTreeParent, gIODTPlane);
+                                    if (oNubSt) outerNub->stop(parent);
+                                    if (oNubAtt) outerNub->detach(parent);
+                                    OSSafeReleaseNULL(outerDisp);
+                                    OSSafeReleaseNULL(outerNub);
+                                }
+                            } else {
+                                OSSafeReleaseNULL(outerDisp);
+                                OSSafeReleaseNULL(outerNub);
+                            }
+                        }
+#endif
+                        babylonStartFoldMonitor();
                         finishUnitScalePolicy(true);
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
@@ -778,5 +1720,16 @@ extern "C" void sheng_wait_display_ready(uint32_t timeout_ms) {
         if (st >= 8u) return;
         IOSleep(10);
     }
+}
+// DPU 9.0 UBWC 4.0 direct-scanout hooks (GopFramebuffer PR #19): disabled while babylon runs dpu-scanout=0.
+bool native_dpu_ubwc_ready(void) { return false; }
+void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
+bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp,
+                                      uint32_t *, uint32_t *, uint32_t *, uint32_t *) {
+    if (out_comp) *out_comp = nullptr;
+    return false;
+}
+bool native_dpu_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool cur_active) {
+    return !cur_active;
 }
 }

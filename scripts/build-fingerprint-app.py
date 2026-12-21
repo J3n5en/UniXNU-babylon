@@ -13,7 +13,8 @@ app_source=out/'app-source';app_source.mkdir(exist_ok=True);shutil.copy2(source/
 run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0','-framework','AppKit',source/'FingerprintIPC.swift',app_source/'main.swift','-o',mac/'XiaomiFingerprint');shutil.rmtree(app_source)
 manager_source=out/'manager-source';manager_source.mkdir(exist_ok=True);shutil.copy2(source/'FingerprintManager.swift',manager_source/'main.swift')
 run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintIPC.swift',manager_source/'main.swift','-o',out/'sheng-fp-manager');shutil.rmtree(manager_source)
-flags=['-Wall','-Wextra','-Werror','-O2','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package')]
+sdk=subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
+flags=['-Wall','-Wextra','-Werror','-O2','-arch','arm64','-mmacosx-version-min=13.0','-isysroot',sdk,'-I'+str(root/'package')]
 run('xcrun','clang',*flags,root/'scripts/sheng-fp-cli.c','-o',out/'sheng-fp-cli')
 run('xcrun','clang',*flags,'-bundle',source/'pam_sheng_fp.c','-lpam','-o',out/'pam_sheng_fp.so')
 run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintLoginPolicy.swift','-o',out/'sheng-fp-login-policy')

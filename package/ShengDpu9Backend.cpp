@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#include "NativeDpuPcc.h"
 #include "dpu/Sm8550Dpu9Catalog.h"
 #include "dpu/Sm8550Dpu9Planes.h"
 #include "dpu/Sm8550Dpu9Color.h"
@@ -202,6 +203,7 @@ struct Dpu9State {
     uint32_t latches = 0u;
     uint32_t vfpDcsCount = 0u;
     uint32_t lastDsiSched = 0u;
+    native_dpu_pcc::DisplayPccState pcc{};
 };
 
 Dpu9State gDpu9;
@@ -272,7 +274,10 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
             }
         }
     }
-    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, true, true, plan);
+    if (!sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, true, true, plan)) return false;
+    // Reserve VIG2 (pipe 2, 0x8000) exclusively for babylon's outer display (CTL1/LM2/p2).
+    if (plan.pipeMask & (1u << 2u)) return false;
+    return true;
 }
 
 static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
@@ -452,6 +457,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->blanked = false;
     st->hasLayout = false;
     st->pendingFlushMask = 0u;
+    st->pcc.init(true);
     return true;
 }
 
@@ -645,6 +651,28 @@ static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length
     return true;
 }
 
+static bool dpu9SetColorMatrix(void *ctx, const uint64_t rawS3132[9], uint32_t function, uint32_t flags) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started || !rawS3132) return false;
+    const bool accepted = ((flags & native_dpu::kColorMatrixFlagLoc9) != 0u)
+        ? st->pcc.setLocation9Matrix(rawS3132)
+        : st->pcc.setSlot(function, rawS3132);
+    if (!accepted) return false;
+    if (st->blanked) return true;
+    const uint32_t dsppMask = (st->topo.mixers >= 2u) ? native_dpu_pcc::kInnerDsppMask : 0x1u;
+    auto rd = [st](uint32_t off) -> uint32_t { return st->io.rdMdp(st->io.cookie, off); };
+    auto wr = [st](uint32_t off, uint32_t v) { st->io.wrMdp(st->io.cookie, off, v); };
+    auto bar = [st]() { if (st->io.barrier) st->io.barrier(st->io.cookie); };
+    auto waitUs = [](uint32_t us) {
+#ifndef SHENG_DPU9_HOST_TEST
+        IODelay(us);
+#else
+        (void)us;
+#endif
+    };
+    return native_dpu_pcc::applyToHardware(st->pcc, rd, wr, bar, waitUs, dsppMask, native_dpu_pcc::kCtl0Base, false);
+}
+
 const NativeDpuBackendOps gShengDpu9Ops = {
     native_dpu::kBackendAbiVersion,
     sizeof(NativeDpuBackendOps),
@@ -658,7 +686,8 @@ const NativeDpuBackendOps gShengDpu9Ops = {
         native_dpu::kCapFastFlip |
         native_dpu::kCapSmmuLeafAudit |
         native_dpu::kCapDynamicRefresh |
-        native_dpu::kCapVfpDcs,
+        native_dpu::kCapVfpDcs |
+        native_dpu::kCapDsppPcc,
     "sm8550-dpu9-sheng",
     &gDpu9,
     dpu9Start,
@@ -674,6 +703,7 @@ const NativeDpuBackendOps gShengDpu9Ops = {
     dpu9SetRefreshRate,
     dpu9GetRefreshRate,
     dpu9ScheduleVfpDcs,
+    dpu9SetColorMatrix,
 };
 
 } // namespace
@@ -683,10 +713,20 @@ extern "C" {
 // [4] latches, [5] ubwcHbb, [6] ubwcErrorEvents, [7] vfpDcsCount
 volatile int32_t native_dpu9_stats[8];
 
+void sheng_dpu9_reset_layout(void) {
+    gDpu9.hasLayout = false;
+}
+
+bool sheng_dpu9_has_hw_error(void) {
+    return gDpu9.started && gDpu9.ubwcErrors.totalEvents != 0u;
+}
+
 void sheng_dpu9_backend_probe(void) {
 #ifndef SHENG_DPU9_HOST_TEST
-    unsigned enabled = 1u;
-    if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
+    // Phase 1 linear BGRA direct scanout uses GopFramebuffer's UEFI-preserving VIG0/VIG1 + real Adreno E1 fence sync;
+    // opt into ShengDpu9Backend explicitly via dpu9=1 (Phase 3 UBWC/multi-layer).
+    unsigned enabled = 0u;
+    if (!PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) || enabled == 0u) return;
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
     if (!native_dpu_register_backend) {

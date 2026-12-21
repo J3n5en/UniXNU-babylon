@@ -48,6 +48,7 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 // 17 endpoint ID read. [10] GPIO word after WLAN_EN, [11] GDSC bits (bit 0 PCIe0, bit 1 PHY) | halt bits << 8, [12] PCS_STATUS1 |
 // PHY poll count << 16, [13] port debug 0 (LTSSM state in bits 0-5), [14] port debug 1, [15] endpoint vendor/device, [16] link ms
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 extern "C" volatile uint32_t native_ufs_extra_stream __attribute__((weak_import));
 extern "C" uint8_t *native_ufs_extra_va __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_extra_uncached __attribute__((weak_import));
@@ -716,6 +717,7 @@ uint64_t pNow() {return pNowNs() / 1000000;}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
 void msiWait(unsigned ms);
+uint32_t msiReclaimStuck(unsigned waitMs);
 void pSleep(unsigned ms) {
     if (gMsiAttached && ms > 0) msiWait(ms);
     else IOSleep(ms);
@@ -1109,19 +1111,55 @@ void netStart() {
 // the WiFi thread, which otherwise sleeps: no polling while the link is quiet.
 constexpr uint32_t kMsiAddrLo = 0x820, kMsiAddrHi = 0x824, kMsiEnable0 = 0x828, kMsiMask0 = 0x82c, kMsiStatus0 = 0x830, kMsiSpi = 141;
 Window gMsiDbi;
-volatile uint32_t gMsiCount, gMsiBits, gMsiWake;
+volatile uint32_t gMsiCount, gMsiBits, gMsiWake, gMsiRescues;
 void msiIrq(void *) {
-    const uint32_t status = gMsiDbi.va[kMsiStatus0 / 4];
-    if (status) gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
+    uint32_t any = 0u;
+    for (unsigned iter = 0; iter < 8; ++iter) {
+        const uint32_t status = gMsiDbi.va[kMsiStatus0 / 4];
+        if (!status) break;
+        gMsiDbi.va[kMsiStatus0 / 4] = status;   // write-one-to-clear: the level line drops before the end of interrupt
+        __asm__ volatile("dsb sy" ::: "memory");
+        (void)gMsiDbi.va[kMsiStatus0 / 4];      // posted-write readback barrier
+        any |= status;
+    }
     gMsiCount = gMsiCount + 1;
-    gMsiBits = gMsiBits | status;
-    __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+    gMsiBits = gMsiBits | any;
+    if (any) __atomic_fetch_or(&gMsiPending, any, __ATOMIC_RELEASE);
     // a line with nothing to clear would storm: turn the receiver off and let the loop poll again
     static uint32_t empty;
-    empty = status ? 0 : empty + 1;
+    empty = any ? 0 : empty + 1;
     if (empty > 100000) {gMsiDbi.va[kMsiEnable0 / 4] = 0; gMsiAttached = false;}
     __atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE);
     thread_wakeup(event_t(&gMsiWake));
+}
+// Timeout-only rescue: masks SPI 141 first so msiIrq() cannot concurrently W1C kMsiStatus0.
+uint32_t msiReclaimStuck(unsigned waitMs) {
+    if (!gMsiAttached || !gMsiDbi.va) return 0u;
+    if (armcpu_spi_mask(32 + kMsiSpi, true) != kIOReturnSuccess) return 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(5);
+    uint32_t hw = 0u;
+    if (__atomic_load_n(&gMsiPending, __ATOMIC_ACQUIRE) == 0u) {
+        hw = gMsiDbi.va[kMsiStatus0 / 4];
+        if (hw) {
+            gMsiDbi.va[kMsiStatus0 / 4] = hw;
+            __asm__ volatile("dsb sy" ::: "memory");
+            (void)gMsiDbi.va[kMsiStatus0 / 4];
+            gMsiBits = gMsiBits | hw;
+            __atomic_fetch_or(&gMsiPending, hw, __ATOMIC_RELEASE);
+            const uint32_t count = __atomic_add_fetch(&gMsiRescues, 1u, __ATOMIC_RELAXED);
+            if (count == 1u || (count & (count - 1u)) == 0u) {
+                static const char kFmtRescue[] __attribute__((section("__DATA_CONST,__const"))) =
+                    "wifi: MSI rescue #%u reclaimed stuck status %08x (ms=%u)";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+                native_wifi_logf(4, kFmtRescue, count, hw, waitMs);
+#pragma clang diagnostic pop
+            }
+        }
+    }
+    (void)armcpu_spi_mask(32 + kMsiSpi, false);
+    return hw;
 }
 int msiAttach() {
     if (!armcpu_spi_attach) return -78;
@@ -1139,8 +1177,11 @@ void msiWait(unsigned ms) {
     if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) return;
     assert_wait_timeout(event_t(&gMsiWake), THREAD_UNINT, ms, NSEC_PER_MSEC);
     if (__atomic_exchange_n(&gMsiWake, 0u, __ATOMIC_ACQ_REL)) {clear_wait(current_thread(), THREAD_AWAKENED); return;}
-    thread_block(THREAD_CONTINUE_NULL);
-    __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
+    const wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
+    if (wr == THREAD_TIMED_OUT && ms >= 250u && gMsiAttached &&
+        __atomic_load_n(&gMsiPending, __ATOMIC_ACQUIRE) == 0u) {
+        (void)msiReclaimStuck(ms);
+    }
 }
 }  // namespace
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
@@ -1330,7 +1371,12 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
         const uint64_t now = pNow();
         if (now >= nextReport) {
             nextReport = now + 30000;
-            native_wifi_logf(6, "wifi: %u MSIs so far, vectors seen %08x", gMsiCount, gMsiBits);
+            static const char kFmtMsiRep[] __attribute__((section("__DATA_CONST,__const"))) =
+                "wifi: %u MSIs so far, vectors seen %08x, rescues %u";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+            native_wifi_logf(6, kFmtMsiRep, gMsiCount, gMsiBits, __atomic_load_n(&gMsiRescues, __ATOMIC_RELAXED));
+#pragma clang diagnostic pop
             native_wifi_logf(6, "wifi: DMA used %zu peak %zu total %zu failures %u", gArena.used, gArena.peak, gArena.bytes, gArena.failures);
             nw_control_stats cs{}; nw_wifi_control_stats_get(&cs);
             native_wifi_logf(6, "wifi: control owner %llu opens %llu closes %llu last %u status %u", cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);

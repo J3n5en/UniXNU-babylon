@@ -106,7 +106,7 @@ constexpr uint32_t kVote2 = 0x52010, kVote2Bits = 0x1fu;
 constexpr uint32_t kHalts[] = {0x2327c, 0x23280, 0x23284, 0x23294, 0x1861c, 0x233cc, 0x233d0, 0x233d4, 0x23004, 0x1e004};
 constexpr uint32_t kRcg[2] = {0x18628, 0x1e010};
 // TLMM pins: secondary MI2S (function 1, 8 mA), I2C (function 2, pull-up), amplifier reset.
-constexpr unsigned kI2sPins[] = {121, 122, 123, 124}, kI2cPins[] = {52, 53, 0, 1}, kResetPin = 90;
+constexpr unsigned kI2sPins[] = {121, 122, 123, 124}, kI2cPins[] = {52, 53, 0, 1}, kResetPin = 90, kBabylonResetPin = 126;
 constexpr uint16_t kStreams[] = {0x1001, 0x1081, 0x1061};
 // GENI I2C at 400 kHz from 19.2 MHz (i2c-qcom-geni.c): divider 2, high 5, low 11, cycle 22.
 constexpr uint32_t kSclCounters = 5u << 20 | 11u << 10 | 22u, kClkCfg = 2u << 4 | 1u;
@@ -195,7 +195,7 @@ struct Audio {
     uint32_t capInFlight;
     ArStream playback, capture;
     ArOobLease configuration;
-    bool outputFault, inputFault, outputBlocked, inputBlocked;
+    bool outputFault, inputFault, outputBlocked, inputBlocked, noSpeakerAmps, babylonCs35l41;
     bool legacyGraphs, stockGraphs;
     bool priming, stockDapEnabled, outputMapUncertain, inputMapUncertain;
     bool micHardwareReady;
@@ -372,9 +372,10 @@ bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
     return ok;
 }
 
-uint32_t captureMapHandle() {return native_stock_audio.available ? gAudio.captureHandle : gAudio.handle;}
+inline bool useStockAudio() {return !gAudio.babylonCs35l41 && native_stock_audio.available;}
+uint32_t captureMapHandle() {return useStockAudio() ? gAudio.captureHandle : gAudio.handle;}
 bool mapCaptureBuffer() {
-    if (!native_stock_audio.available) return gAudio.handle != 0;
+    if (!useStockAudio()) return gAudio.handle != 0;
     if (gAudio.captureHandle) return true;
     if (gAudio.inputMapUncertain) return false;
     uint8_t packet[GPR_MAX_PACKET];
@@ -481,11 +482,11 @@ bool runProgram(unsigned amp, const Cs35Step *steps, unsigned count, Cs35Run &ru
         Cs35Action act;
         const int k = cs35_run_next(&run, &act);
         if (k == Cs35Finished) return true;
-        if (k == Cs35Wait) {IOSleep(act.delay_ms); if (native_stock_audio.available) pumpStockPlayback(); continue;}
+        if (k == Cs35Wait) {IOSleep(act.delay_ms); if (useStockAudio()) pumpStockPlayback(); continue;}
         uint32_t value = 0;
         if (!transfer(b, address, act, &value)) return false;
         cs35_run_result(&run, value);
-        if (native_stock_audio.available) pumpStockPlayback();
+        if (useStockAudio()) pumpStockPlayback();
     }
 }
 
@@ -710,8 +711,9 @@ bool setupPins() {
         return gAudio.pins[gAudio.pinCount++].va;
     };
     for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 3u << 6);}
-    for (unsigned g : kI2cPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 2u << 2 | 0u << 6 | 3u);}
-    uintptr_t reset = pin(kResetPin);
+    const unsigned i2cCount = gAudio.babylonCs35l41 ? 2u : 4u;
+    for (unsigned i = 0; i < i2cCount; ++i) {uintptr_t p = pin(kI2cPins[i]); if (!p) return false; wr32(p, 0, 2u << 2 | 0u << 6 | 3u);}
+    uintptr_t reset = pin(gAudio.babylonCs35l41 ? kBabylonResetPin : kResetPin);
     if (!reset) return false;
     gAudio.ampReset = reset;
     wr32(reset, 4, 0);                       // output low
@@ -729,17 +731,20 @@ bool setupClocks() {
     wr32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff, rd32(gAudio.gccVote.va, TB_GCC_GPLL0_ENABLE & 0xfff) | 1u);
     for (unsigned i = 0; i < 10000 && !(rd32(gAudio.gccLow.va, TB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
     wr32(gAudio.gccVote.va, kVote1 & 0xfff, rd32(gAudio.gccVote.va, kVote1 & 0xfff) | kVote1Bits);
-    if (sm8550_gcc_update32) {
-        if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (kVote2 & 0xfff)),0,kVote2Bits)) return false;
-    } else wr32(gAudio.gccVote.va, kVote2 & 0xfff, rd32(gAudio.gccVote.va, kVote2 & 0xfff) | kVote2Bits);
+    if (!gAudio.babylonCs35l41) {
+        if (sm8550_gcc_update32) {
+            if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gAudio.gccVote.va + (kVote2 & 0xfff)),0,kVote2Bits)) return false;
+        } else wr32(gAudio.gccVote.va, kVote2 & 0xfff, rd32(gAudio.gccVote.va, kVote2 & 0xfff) | kVote2Bits);
+    }
     auto halt = [](uint32_t reg) -> uint32_t {
         const uintptr_t page = (reg >> 12) == 0x18 ? gAudio.gcc18.va : (reg >> 12) == 0x1e ? gAudio.gcc1e.va : gAudio.gcc23.va;
         return rd32(page, reg & 0xfff);
     };
+    const unsigned haltCount = gAudio.babylonCs35l41 ? 5u : (unsigned)(sizeof(kHalts) / sizeof(kHalts[0]));
     bool ok = false;
     for (unsigned i = 0; i < 2000 && !ok; ++i) {
         ok = true;
-        for (uint32_t reg : kHalts) {const uint32_t v = halt(reg); if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) ok = false;}
+        for (unsigned h = 0; h < haltCount; ++h) {const uint32_t v = halt(kHalts[h]); if ((v & TB_CBCR_CLK_OFF) && !(v & 2u)) ok = false;}
         if (!ok) IODelay(10);
     }
     return ok;   // never touch an engine without running clocks
@@ -780,6 +785,21 @@ bool setupAmps() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     int32_t found = 0;
+    if (gAudio.babylonCs35l41) {
+        static const unsigned kBabylonAmps[2] = {0u, 2u}; // bus 0: 0x40 (Left/Top, slot 0), 0x42 (Right/Bottom, slot 1)
+        for (unsigned idx = 0; idx < 2; ++idx) {
+            const unsigned amp = kBabylonAmps[idx];
+            const unsigned n = cs35l41_init_program(steps, idx);
+            if (!n || !runProgram(amp, steps, n, run) || !run.reads[0] || run.reads[0] == UINT32_MAX) continue;
+            native_audio_amps[amp][0] = run.reads[0];
+            native_audio_amps[amp][1] = run.reads[1];
+            found |= 1 << amp;
+        }
+        native_audio_stats[6] = found;
+        IOLog("babylon cs35l41: found=0x%x amp0=%08x/%08x amp2=%08x/%08x\n",
+              found, native_audio_amps[0][0], native_audio_amps[0][1], native_audio_amps[2][0], native_audio_amps[2][1]);
+        return found != 0;
+    }
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
         const unsigned n = native_stock_audio.available ?
             cs35_stock_amp_program(steps, &native_stock_audio.amps[amp]) : cs35_init_program(steps, cs35_slot(amp));
@@ -814,7 +834,7 @@ void powerDownAmps() {
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
         if (!(native_audio_stats[6] & (1 << amp))) continue;
-        runProgram(amp, steps, cs35_power_down_program(steps), run);
+        runProgram(amp, steps, gAudio.babylonCs35l41 ? cs35l41_power_down_program(steps) : cs35_power_down_program(steps), run);
     }
 }
 
@@ -1027,14 +1047,15 @@ bool powerUpAmps() {
     Cs35Step steps[CS35_MAX_STEPS];
     Cs35Run run;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp)
-        if ((native_audio_stats[6] & (1 << amp)) && !runProgram(amp, steps, cs35_power_up_program(steps), run)) return false;
+        if ((native_audio_stats[6] & (1 << amp)) &&
+            !runProgram(amp, steps, gAudio.babylonCs35l41 ? cs35l41_power_up_program(steps) : cs35_power_up_program(steps), run)) return false;
     return true;
 }
 
 void stopOutput();
 void startOutput() {
     if (gAudio.running || gAudio.outputBlocked || !gAudio.up || nowMs() < gAudio.outputRetry) return;
-    if (native_stock_audio.available && !gAudio.stockGraphs) return;
+    if (useStockAudio() && !gAudio.stockGraphs) return;
     const bool wantMuted = (gAudio.ctl && (__atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE) & kAudioOutputMuted) != 0u);
     uint32_t failedStage = 0;
     if (gAudio.stockGraphs ? (!gAudio.stockDapEnabled || !prepareStockAmps()) : (!wantMuted && !powerUpAmps())) failedStage=1;
@@ -1182,7 +1203,7 @@ void stopInput() {
     bool stopped = true;
     for (uint32_t sg : kMicDown)
         if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP)) stopped = false;
-    if (!stopped || (failed && native_stock_audio.available)) {
+    if (!stopped || (failed && useStockAudio())) {
         if (!stopped) gAudio.capture.poisoned = 1;
         gAudio.inputBlocked = true; gAudio.micReady = false;
         __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputReady, __ATOMIC_ACQ_REL);
@@ -1263,7 +1284,7 @@ void handle(const ArAnswer &a) {
 bool recoverStockOutput();
 bool recoverStockInput();
 void observeStockDspState() {
-    if (!native_stock_audio.available || __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return;
+    if (!useStockAudio() || __atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return;
     gAudio.outputBlocked = true;
     gAudio.stockDapEnabled = false;
     uint32_t clear = ShengAudioOutputReady;
@@ -1312,10 +1333,10 @@ void serve(uint32_t ms) {
                     gAudio.outputRetry = 0;
                     gAudio.inputRetry = 0;
                 }
-                if (native_stock_audio.available && (gAudio.outputBlocked || !gAudio.stockGraphs)) recoverStockOutput();
+                if (!gAudio.noSpeakerAmps && useStockAudio() && (gAudio.outputBlocked || !gAudio.stockGraphs)) recoverStockOutput();
                 if (gAudio.inputBlocked) recoverStockInput();
                 // The path stays up kKeepMs after the plug-in stops: the amplifiers' power-up would cut the start of the next sound.
-                if (want & ShengAudioOutputRunning) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
+                if (!gAudio.noSpeakerAmps && (want & ShengAudioOutputRunning)) {gAudio.stopAsked = 0; if (!gAudio.running) startOutput();}
                 else if (gAudio.running && !gAudio.stopAsked) gAudio.stopAsked = nowMs();
                 else if (gAudio.running && nowMs() - gAudio.stopAsked >= kKeepMs) {gAudio.stopAsked = 0; stopOutput();}
                 if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
@@ -1544,6 +1565,13 @@ bool micRail() {
     send(res.address, 1800);
     send(res.address + 4, 1);
     native_mic_stats[2] = 3;
+    // Also vote pm_humu_bob1 (cdc-vdd-mic-bias-supply, 3.3 V) so WCD938x MICBIAS1..4 have bias power.
+    QcomRpmhResource bob;
+    if (!qcom_cmd_db_find(db, kDbSize, "bobb1", &bob)) {
+        send(bob.address, 3300);
+        send(bob.address + 4, 1);
+        native_mic_stats[2] = 7;
+    }
     return true;
 }
 
@@ -1602,11 +1630,57 @@ bool swrRead(uint8_t dev, uint16_t reg, uint8_t *value) {
 // port 2, TX decimator 0 from SWR_MIC1, codec DMA TX3) for audio bit 2, run for about two seconds: [0] stage (positive progress,
 // negative the failing step), [1] last DSP status, [2] periods asked, [3] periods returned, [4] bytes, [5] peak, [6] mean absolute value,
 // [7] non-zero samples
-extern "C" {volatile int32_t native_mic_capture[8];}
+extern "C" {
+volatile int32_t native_mic_capture[8];
+volatile uint32_t babylon_mic_sel = 1; // 1=AMIC1(ADC1/SWR_MIC0), 2=AMIC2(ADC2/SWR_MIC1), 3=AMIC3(ADC2/SWR_MIC1), 4=AMIC4(ADC3/SWR_MIC2), 5=AMIC5(ADC3/SWR_MIC2)
+}
+static uint8_t gBabylonMicDev = 0;
+static Region gBabylonTxRegion;
+
 bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t value) {
     uint8_t v = 0;
     if (!swrRead(dev, reg, &v)) return false;
     return swrWrite(dev, reg, (uint8_t)((v & ~mask) | (value & mask)));
+}
+
+static bool babylonApplyMicRoute(uint8_t dev, uintptr_t tx, uintptr_t m, uint32_t sel) {
+    if (!dev || !tx || !m || sel < 1u || sel > 5u) return false;
+    bool ok = true;
+    // Configure slave DP1 (0x120: ADC1=ch0 0x01, ADC2=ch1 0x02) and DP2 (0x220: ADC3=ch0 0x01),
+    // and SWRM v2.0 master DP1 (0x1124 -> SWR_MIC0), DP2 (0x1224 -> SWR_MIC1), DP3 (0x1324 -> SWR_MIC2).
+    const uint8_t dp1Mask = (sel == 1u) ? 0x01u : (sel <= 3u ? 0x02u : 0x00u);
+    const uint8_t dp2Mask = (sel >= 4u) ? 0x01u : 0x00u;
+    if (sel == 2u || sel == 3u) ok = swrUpdate(dev, 0x3127, 0x80, sel == 3u ? 0x80 : 0x00);
+    if (sel == 4u || sel == 5u) ok = ok && swrUpdate(dev, 0x3127, 0x40, sel == 5u ? 0x40 : 0x00);
+    ok = ok && swrWrite(dev, 0x105, dp1Mask) && swrWrite(dev, 0x205, dp2Mask);
+    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) {
+        ok = swrWrite(dev, (uint16_t)(0x120 + bank), dp1Mask) &&
+             swrWrite(dev, (uint16_t)(0x220 + bank), dp2Mask);
+    }
+    if (!ok) return false;
+    const uint32_t mPort = (sel <= 3u) ? 1u : 2u; // SM8550 SWRM v2.0: Port 1 = 0x1224 (ADC1/2), Port 2 = 0x1324 (ADC3/4)
+    const uint32_t mChMask = (sel == 2u || sel == 3u) ? 0x02u : 0x01u;
+    const uint32_t txMux = (sel == 1u) ? 1u : (sel <= 3u ? 2u : 3u); // 1=SWR_MIC0, 2=SWR_MIC1, 3=SWR_MIC2
+    for (uint32_t p = 1; p <= 2; ++p) {
+        const uint32_t base = 0x1224u + 0x100u * (p - 1u);
+        const uint32_t en = (p == mPort) ? mChMask : 0u;
+        for (uint32_t bank = 0; bank < 2; ++bank) {
+            wr32(m, base + 0x40u * bank, 0x01u | (en << 24));
+            wr32(m, (base + 4u) + 0x40u * bank, 0x02u);
+            wr32(m, (base + 0x10u) + 0x40u * bank, 0xf0u);
+        }
+        wr32(m, base + 8u, 0);
+    }
+    // Route TX macro decimator 0 input mux to SWR_MIC0 (1), SWR_MIC1 (2), or SWR_MIC2 (3).
+    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | txMux);
+    __atomic_store_n(&babylon_mic_sel, sel, __ATOMIC_RELEASE);
+    return true;
+}
+
+extern "C" int babylon_set_mic_src(uint32_t sel) {
+    if (sel < 1u || sel > 5u) return -22;
+    if (!gBabylonMicDev || !gSwr.r.va || !gBabylonTxRegion.va) return -19;
+    return babylonApplyMicRoute(gBabylonMicDev, gBabylonTxRegion.va, gSwr.r.va, sel) ? 0 : -5;
 }
 void capStage(int s) {native_mic_capture[0] = s;}
 bool closeMicGraphs(bool mic, bool capture, bool stop) {
@@ -1655,7 +1729,7 @@ bool openMicGraphs() {
 // Capture owns a separate map in the stock route. Fence endpoint destruction
 // and UNMAP before clearing poisoned DMA state; never reset the shared ADSP.
 bool recoverStockInput() {
-    if (!native_stock_audio.available || !gAudio.micHardwareReady || gAudio.capturing ||
+    if (!useStockAudio() || !gAudio.micHardwareReady || gAudio.capturing ||
         !gAudio.up || gAudio.inputMapUncertain || nowMs() < gAudio.inputRetry ||
         gAudio.inputRecoveryAttempts >= 3) return false;
     ++gAudio.inputRecoveryAttempts;
@@ -1697,34 +1771,38 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     ok = ok && swrUpdate(dev, 0x308f, 0x01, 0);
     if (!ok) {capStage(-1); return false;}
     capStage(2);
-    // Micbias 3 at 2.75 V, then on; ADC2 from INP3 (AMIC3); the ADC clocks; ADC2 request in normal mode; ADC2 gain 18 (of 20; recordings
-    // at 10 were quiet, i533).
-    ok = swrUpdate(dev, 0x3025, 0x3f, 0x23) && swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
-         swrUpdate(dev, 0x3417, 0x01, 0x01) && swrUpdate(dev, 0x3025, 0xc0, 0x40) && swrUpdate(dev, 0x3127, 0x80, 0x80) &&
-         swrUpdate(dev, 0x3408, 0x18, 0x18) && swrUpdate(dev, 0x3457, 0x03, 0x02) && swrUpdate(dev, 0x300f, 0x20, 0x20) &&
-         swrUpdate(dev, 0x3410, 0xf0, 0x30) && swrUpdate(dev, 0x3409, 0x20, 0x20) && swrUpdate(dev, 0x300f, 0x20, 0) &&
-         swrUpdate(dev, 0x300f, 0x1f, 18);
+    // Enable Micbias 1/2/3/4 at 2.75 V and ADC1 (AMIC1), ADC2 (AMIC2/3), ADC3 (AMIC4/5) in normal mode
+    // with gain 18/20, so babylon defaults to AMIC1 (ADC1/SWR_MIC0) and can live-switch AMIC1..5 via sysctl.
+    ok = swrUpdate(dev, 0x3022, 0x3f, 0x23) && swrUpdate(dev, 0x3023, 0x3f, 0x23) &&
+         swrUpdate(dev, 0x3025, 0x3f, 0x23) && swrUpdate(dev, 0x3026, 0x3f, 0x23) &&
+         swrUpdate(dev, 0x3409, 0xf0, 0xf0) && swrUpdate(dev, 0x3408, 0x10, 0x10) &&
+         swrUpdate(dev, 0x3417, 0x01, 0x01) &&
+         swrUpdate(dev, 0x3022, 0xc0, 0x40) && swrUpdate(dev, 0x3023, 0xc0, 0x40) &&
+         swrUpdate(dev, 0x3025, 0xc0, 0x40) && swrUpdate(dev, 0x3026, 0xc0, 0x40) &&
+         swrUpdate(dev, 0x3127, 0xc0, 0x80) && swrUpdate(dev, 0x3408, 0x18, 0x18) &&
+         swrUpdate(dev, 0x3457, 0x03, 0x02) &&
+         swrUpdate(dev, 0x300f, 0x60, 0x60) && swrUpdate(dev, 0x3011, 0x40, 0x40) &&
+         swrUpdate(dev, 0x3410, 0xff, 0x33) && swrUpdate(dev, 0x3411, 0x0f, 0x03) &&
+         swrUpdate(dev, 0x3409, 0x70, 0x70) &&
+         swrUpdate(dev, 0x300f, 0x60, 0) && swrUpdate(dev, 0x3011, 0x40, 0) &&
+         swrUpdate(dev, 0x300e, 0x1f, 18) && swrUpdate(dev, 0x300f, 0x1f, 18) &&
+         swrUpdate(dev, 0x3010, 0x1f, 18);
     if (!ok) {capStage(-2); return false;}
     capStage(3);
-    // Slave data port 1 (ADC1/ADC2), channel 2, both banks: isochronous normal mode, 1 bit per sample, sample interval 2, offsets 0,
-    // horizontal start and stop 15, lane 2; then prepare and enable the channel.
-    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10)
-        ok = swrWrite(dev, (uint16_t)(0x122 + bank), 1) && swrWrite(dev, (uint16_t)(0x123 + bank), 0) && swrWrite(dev, (uint16_t)(0x124 + bank), 0) &&
-             swrWrite(dev, (uint16_t)(0x125 + bank), 0) && swrWrite(dev, (uint16_t)(0x126 + bank), 0xff) && swrWrite(dev, (uint16_t)(0x128 + bank), 2);
-    ok = ok && swrWrite(dev, 0x102, 0) && swrWrite(dev, 0x103, 0) && swrWrite(dev, 0x105, 0x02);
-    for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10) ok = swrWrite(dev, (uint16_t)(0x120 + bank), 0x02);
-    if (!ok) {capStage(-3); return false;}
-    // Master data port 2 in both banks: sample interval 1 (the device tree's value), offsets 0, lane 2, horizontal 0 to 15, word length 1,
-    // channel 2 enabled.
-    for (uint32_t bank = 0; bank < 2; ++bank) {
-        wr32(m, 0x1224 + 0x40 * bank, 0x01u | 0x02u << 24);
-        wr32(m, 0x1228 + 0x40 * bank, 0x02);
-        wr32(m, 0x1234 + 0x40 * bank, 0xf0);
+    gBabylonMicDev = dev;
+    if (!gBabylonTxRegion.va) (void)mapRegion(kTxMacro, 0x1000, gBabylonTxRegion);
+    // Slave DP1 (0x120: ADC1/ADC2) and DP2 (0x220: ADC3/ADC4), both banks: isochronous normal mode, 1 bit/sample,
+    // sinterval 2, offsets 0, hstart/hstop 15, lane 2.
+    for (uint16_t dp = 0x100; dp <= 0x200 && ok; dp += 0x100) {
+        for (uint16_t bank = 0; bank <= 0x10 && ok; bank += 0x10)
+            ok = swrWrite(dev, (uint16_t)(dp + 0x22 + bank), 1) && swrWrite(dev, (uint16_t)(dp + 0x23 + bank), 0) &&
+                 swrWrite(dev, (uint16_t)(dp + 0x24 + bank), 0) && swrWrite(dev, (uint16_t)(dp + 0x25 + bank), 0) &&
+                 swrWrite(dev, (uint16_t)(dp + 0x26 + bank), 0xff) && swrWrite(dev, (uint16_t)(dp + 0x28 + bank), 2);
+        ok = ok && swrWrite(dev, (uint16_t)(dp + 0x02), 0) && swrWrite(dev, (uint16_t)(dp + 0x03), 0);
     }
-    wr32(m, 0x122c, 0);
+    if (!ok || !babylonApplyMicRoute(dev, tx, m, __atomic_load_n(&babylon_mic_sel, __ATOMIC_ACQUIRE))) {capStage(-3); return false;}
     capStage(4);
-    // TX macro decimator 0: SWR_MIC1 through SWR_MIC, 48 kHz, 150 Hz high-pass, clock on, muted until the analog path settles.
-    wr32(tx, 0x100, (rd32(tx, 0x100) & ~0xfu) | 2);
+    // TX macro decimator 0: SWR_MIC (set by babylonApplyMicRoute), 48 kHz, 150 Hz high-pass, clock on, muted until settled.
     wr32(tx, 0x104, (rd32(tx, 0x104) & ~3u) | 1);
     wr32(tx, 0x404, (rd32(tx, 0x404) & ~(3u << 5 | 3u << 1)) | 2u << 5);
     wr32(tx, 0x400, (rd32(tx, 0x400) & ~0x3fu) | 4 | 0x10);
@@ -1926,12 +2004,22 @@ void audioThread(void *, wait_result_t) {
     if (!setupBuffer() || !setupShared()) {fail(10); return;}
     if (!setupSmmu()) {fail(11); return;}
     stage(20);
-    if (!setupPins()) {fail(20); return;}
-    stage(30);
-    if (!setupClocks()) {fail(30); return;}
-    if (!setupBus(0) || !setupBus(1)) {fail(31); return;}
-    stage(40);
-    if (!setupAmps()) {fail(40); return;}
+    if (!gAudio.noSpeakerAmps) {
+        const bool busOk = setupPins() && setupClocks() && setupBus(0) && (gAudio.babylonCs35l41 || setupBus(1));
+        stage(40);
+        if (!busOk || !setupAmps()) {
+            if (gAudio.babylonCs35l41) {
+                IOLog("babylon cs35l41: speaker init skipped (busOk=%u found=0x%x); continuing mic/ADSP\n", busOk ? 1u : 0u, native_audio_stats[6]);
+                gAudio.noSpeakerAmps = true;
+                gAudio.outputBlocked = true;
+            } else {
+                fail(busOk ? 40 : 31);
+                return;
+            }
+        }
+    } else {
+        gAudio.outputBlocked = true;
+    }
     stage(50);
     static const ShengAdspClient client = {dspState, dspReceive};
     gAudio.channel = sheng_adsp_channel("adsp_apps", kIntentSize, kIntentCount, 0, &client, nullptr);
@@ -1941,11 +2029,18 @@ void audioThread(void *, wait_result_t) {
     if (!dspReady()) return;
     probeAudioModules();
     stage(52);
-    if (native_stock_audio.available) {
-        if (!stageStockGraph()) fail(59); // publish a non-ready service for bounded recovery
-    } else if (!openGraphs()) return;
+    if (!gAudio.noSpeakerAmps) {
+        if (useStockAudio()) {
+            if (!stageStockGraph()) fail(59); // publish a non-ready service for bounded recovery
+        } else if (!openGraphs()) {
+            if (gAudio.babylonCs35l41) {
+                IOLog("babylon cs35l41: openGraphs failed; continuing mic/ADSP\n");
+                gAudio.outputBlocked = true;
+            } else return;
+        }
+    }
     stage(56);
-    if (gAudio.toneMs && !gAudio.outputBlocked) playTone();
+    if (!gAudio.noSpeakerAmps && gAudio.toneMs && !gAudio.outputBlocked) playTone();
     if (gAudio.mode & 4) micBringUp();
     if (!publishService()) {fail(58); return;}
     const uint32_t ready = (gAudio.outputBlocked ? 0u : ShengAudioOutputReady) |
@@ -2030,6 +2125,13 @@ extern "C" void sheng_audio_probe(void) {
     if (!gAudioStorage) gAudioStorage = static_cast<Audio *>(IOMallocType(Audio));
     if (!gAudioStorage) {fail(2); return;}
     gAudio.mode = mode;
+    // babylon uses 2x CS35L41 on QUP1 SE5 (0x40/0x42, reset GPIO 126) and wires QUP2 SE0 to the outer touch (st,spi-sec).
+    // Default to babylon's 2x CS35L41 unless audio-cs35l43=1 (sheng) or audio-cs35l41=0 (mute speakers) is passed.
+    unsigned cs35l43 = 0, cs35l41 = 1;
+    PE_parse_boot_argn("audio-cs35l43", &cs35l43, sizeof cs35l43);
+    PE_parse_boot_argn("audio-cs35l41", &cs35l41, sizeof cs35l41);
+    gAudio.babylonCs35l41 = (cs35l43 == 0 && cs35l41 != 0);
+    gAudio.noSpeakerAmps = (cs35l43 == 0 && !gAudio.babylonCs35l41);
     gAudio.toneMs = (mode & 2) ? 1500 : 0;
     gAudio.atten = 30;
     PE_parse_boot_argn("audio-tone-ms", &gAudio.toneMs, sizeof gAudio.toneMs);

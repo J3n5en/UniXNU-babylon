@@ -131,7 +131,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{'#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -523,7 +523,71 @@ for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o'):
             if '11IOHIDDevice' in name:
                 require(hid_bindings.get(name) == hid_slots[i][0] + slide, f'{vt_name} slot {i} ({name}) is the original entry')
     hid_vtables += vtables
-HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice'}
+HID_DATA = {'__ZN11IOHIDDevice10gMetaClassE', '__ZTV11IOHIDDevice',
+            '__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
+als_late = None
+if MACOS and Path(__file__).resolve().with_name(f'hid-eventservice-{BUILD}.json').is_file():
+    ALS_DIR = OUT / 'als'
+    ALS_DIR.mkdir(exist_ok=True)
+    als_command, j = [], 0
+    while j < len(hid_command):
+        value = hid_command[j]
+        if value == hid_source:
+            als_command.append(str(ROOT / 'kits/sheng/BabylonAlsService.cpp'))
+        elif value in ('-o', '-MF'):
+            als_command += [value, str(ALS_DIR / ('BabylonAlsService.o' if value == '-o' else 'BabylonAlsService.d'))]
+            j += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            als_command.append(value)
+        j += 1
+    macsdk_als = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    als_command += ['-idirafter', f'{macsdk_als}/System/Library/Frameworks/Kernel.framework/Headers',
+                    '-Wno-deprecated-declarations', '-mgeneral-regs-only', '-Oz']
+    run(als_command, cwd=r['directory'])
+    es_abi = json.loads(Path(__file__).resolve().with_name(f'hid-eventservice-{BUILD}.json').read_text())
+    require(es_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'IOHIDEventService fixture of the same collection')
+    es_slots = [(int(t, 16), int(d, 16)) for t, d in es_abi['slots']]
+    es_pure = {i for i, (t, _) in enumerate(es_slots) if t == PURE_TARGET}
+    es_by_div = {}
+    for i, (_, d) in enumerate(es_slots):
+        es_by_div.setdefault(d, []).append(i)
+    for n, v in es_abi['bindings'].items():
+        hid_bindings[n] = int(v, 16) + slide
+    als_raw = (ALS_DIR / 'BabylonAlsService.o').read_bytes()
+    als_found = object_symbols(als_raw)
+    als_vt = '__ZTV17BabylonAlsService'
+    als_own = ('__ZN17BabylonAlsService', '__ZNK17BabylonAlsService')
+    als_entries = object_vtable(als_raw, als_found, als_vt, len(es_slots) + 1)
+    require(all(als_entries[:len(es_slots)]) and not als_entries[len(es_slots)],
+            f'{als_vt}: exactly the {len(es_slots)} IOHIDEventService entries')
+    als_override_slot = {}
+    for i, (name, word) in enumerate(als_entries[:len(es_slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == es_slots[i][1],
+                f'{als_vt} slot {i} ({name}) signed with the original diversity {es_slots[i][1]:#x}')
+        if name.startswith(als_own):
+            prefix = als_own[0] if name.startswith(als_own[0]) else als_own[1]
+            als_override_slot[name[len(prefix):]] = i
+        elif '17IOHIDEventService' in name:
+            require(i not in es_pure, f'{als_vt} slot {i} ({name}) implements an abstract original slot')
+            require(hid_bindings.setdefault(name, es_slots[i][0] + slide) == es_slots[i][0] + slide,
+                    f'{als_vt} slot {i} ({name}) is the original entry')
+        else:
+            require(i < es_abi.get('base_slots', BASE),
+                    f'{als_vt} slot {i} ({name}) is a kernel method within IOService slots')
+    for name in sorted({n for n, _, k in als_found if k == 1 and ('17IOHIDEventService' in n or '10IOHIDEvent' in n)} - set(hid_bindings)):
+        tail = next((name[len(q):] for q in ('__ZN17IOHIDEventService', '__ZNK17IOHIDEventService') if name.startswith(q)), None)
+        if tail in als_override_slot:
+            slot = als_override_slot[tail]
+        else:
+            matches = es_by_div.get(discriminator(name[1:]), [])
+            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
+            slot = matches[0]
+        require(slot not in es_pure, f'{name}: not an abstract original slot')
+        hid_bindings[name] = es_slots[slot][0] + slide
+    als_late = ALS_DIR / 'BabylonAlsService.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_BabylonAlsService.cpp',
+         ALS_DIR / 'BabylonAlsService.o', als_late])
+    hid_vtables.append(als_vt)
 hid_text, hid_addresses = '.text\n.p2align 2\n', ''
 for name, va in sorted(hid_bindings.items()):
     if name in HID_DATA:
@@ -543,8 +607,8 @@ keyboard_late = KEYBOARD_DIR / 'KeyboardCover.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
-compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
+compile_cpp(hid_probe, OUT / 'HidInputProbe.o', ('-Oz',))
+input_objects = [hid_late, keyboard_late, *([als_late] if als_late else []), OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
@@ -567,25 +631,26 @@ USE_NATIVE_IOA2_AUDIO = (not MACOS) and (IOA2 / 'include/NativeIOA2Audio.h').is_
 USE_UPSTREAM_QCOM_DEVAUTH = False
 board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
-dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
+dpu9_extra = ('-Oz', '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ()), ('AudioProbe', audio_extra),
+                    ('AdspProbe', ('-Oz',)), ('BabylonSensors', ('-Oz',)), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
                     ('ShengDpu9Backend', dpu9_extra),
-                    ('BatteryProbe', ()), ('KeyboardProbe', ()),
+                    ('BatteryProbe', ()), ('KeyboardProbe', ('-Oz',)),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
-                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ()),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
                     # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
-                    *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
+                    *([('ShengDevauthProbe', ('-Oz',))] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
-for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ()), ('ThermalLevel', ())]:
+for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ()),
+                    ('BabylonCamera', ('-Oz', '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(ROOT / 'kits/Sm8550Platform')))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
@@ -968,6 +1033,18 @@ if MACOS:
     input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
                       AES_OUT / 'FairPlayIdentity.o']
     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+HAS_BABYLON_UVC = False
+if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/BabylonVirtualUvc.cpp').exists():
+    import importlib.util
+    uvc_spec = importlib.util.spec_from_file_location('build_babylon_uvc', DEVICE / 'scripts/build-babylon-uvc.py')
+    uvc_mod = importlib.util.module_from_spec(uvc_spec)
+    uvc_spec.loader.exec_module(uvc_mod)
+    input_objects += uvc_mod.build_virtual_uvc(
+        DEVICE, board_dir, abi['kernelcache_sha256'], compile_cpp,
+        TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
+    )
+    HAS_BABYLON_UVC = True
+    print('Camera: SM8550 Spectra 680 + 4-slice parallel ISP + pure-kernel Virtual UVC 1.1 (babylon-uvc=1 default when babylon-camera>=3)')
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
@@ -1007,7 +1084,12 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c',
             'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h')]
-sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
+sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h',
+            'BabylonCamera.cpp', 'BabylonCameraAbi.h', 'BabylonCamCci.h', 'BabylonCamCore.h', 'BabylonCamL3.h', 'BabylonCamPower.h', 'BabylonCamSensors.h',
+            'BabylonCamUvcBridge.h', 'BabylonColorAls.h')]
+if HAS_BABYLON_UVC:
+    sources += [DEVICE / 'package/BabylonUvcProto.h', DEVICE / 'package/BabylonVirtualUvc.cpp',
+                DEVICE / 'scripts/build-babylon-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
 # The secure world call lock of AdspProbe, VideoProbe, GpuPowerProbe and ShengDevauthProbe.
 sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
@@ -1025,14 +1107,16 @@ if MACOS:
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
-                Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+                Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json'),
+                KITS / 'BabylonAlsService.cpp',
+                Path(__file__).resolve().with_name(f'hid-eventservice-{BUILD}.json')]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
-sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', KITS / 'BabylonUsbOtg.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
 def source_name(path):

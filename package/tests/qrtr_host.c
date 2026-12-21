@@ -13,7 +13,7 @@ static uint32_t rd32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] <
 static uint32_t rd16(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8;}
 static void wr32(uint8_t *p, uint32_t v) {for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));}
 
-typedef struct {uint8_t packet[16][512]; uint32_t length[16]; unsigned count, refuse;} Wire;
+typedef struct {uint8_t packet[16][4096]; uint32_t length[16]; unsigned count, refuse;} Wire;
 static int capture(void *context, const uint8_t *packet, uint32_t length)
 {
     Wire *w = context;
@@ -51,9 +51,10 @@ static void on_data(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
 static void router(void)
 {
     static Wire w;
-    QcomQrtr q;
+    static QcomQrtr q;
     qcom_qrtr_init(&q, 1, capture, &w);
     CHECK(qcom_qrtr_add_service(&q, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, 1, on_data, NULL) == 0);
+    CHECK(qcom_qrtr_add_client(&q, 0x4201, on_data, NULL) == 0);
     CHECK(w.count == 0);  /* nothing is announced before the remote's hello */
     qcom_qrtr_start(&q);
     CHECK(w.count == 1 && q.hello_sent && w.length[0] == 32 + 20);
@@ -69,8 +70,9 @@ static void router(void)
     const uint8_t *a = w.packet[1];
     CHECK(rd32(a + 4) == QCOM_QRTR_NEW_SERVER && rd32(a + 24) == 5 && rd32(a + 28) == QCOM_QRTR_PORT_CTRL && rd32(a + 20) == 20);
     CHECK(rd32(a + 32) == QCOM_QRTR_NEW_SERVER && rd32(a + 36) == 0x40 && rd32(a + 40) == 0x101 && rd32(a + 44) == 1 && rd32(a + 48) == 1);
-    /* a service added later is announced at once */
+    /* a service added later is announced at once; a client-only port is never announced */
     CHECK(qcom_qrtr_add_service(&q, 0x99, 1, 2, on_data, NULL) == 0 && w.count == 3 && rd32(w.packet[2] + 36) == 0x99);
+    CHECK(qcom_qrtr_add_client(&q, 0x4202, on_data, NULL) == 0 && w.count == 3);
 
     /* the remote's services: added, updated, removed, and the empty end-of-listing record ignored */
     n = make_ctrl(p, QCOM_QRTR_NEW_SERVER, 5, 0x42, 0x4a01, 5, 33); qcom_qrtr_receive(&q, p, n);
@@ -86,17 +88,30 @@ static void router(void)
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 1 && got.port == 1 && got.node == 5 && got.from == 77 && got.length == 5);
     CHECK(!memcmp(got.data, msg, 5) && w.count == 4 && q.resumes_sent == 1);
     const uint8_t *r = w.packet[3];
-    CHECK(rd32(r + 4) == QCOM_QRTR_RESUME_TX && rd32(r + 32) == QCOM_QRTR_RESUME_TX && rd32(r + 36) == 5 && rd32(r + 40) == 77);
+    CHECK(rd32(r + 4) == QCOM_QRTR_RESUME_TX && rd32(r + 8) == 1 && rd32(r + 12) == 1 && rd32(r + 24) == 5 && rd32(r + 28) == 77);
+    CHECK(rd32(r + 32) == QCOM_QRTR_RESUME_TX && rd32(r + 36) == 1 && rd32(r + 40) == 1);
+    /* data to client-only port is delivered and its RESUME_TX carries local_node:client_port */
+    n = make(p, QCOM_QRTR_DATA, 5, 34, 1, 1, 0x4201, msg, 4);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && got.port == 0x4201 && got.from == 34 && got.length == 4 && w.count == 5 && q.resumes_sent == 2);
+    const uint8_t *rc = w.packet[4];
+    CHECK(rd32(rc + 4) == QCOM_QRTR_RESUME_TX && rd32(rc + 8) == 1 && rd32(rc + 12) == 0x4201 && rd32(rc + 24) == 5 && rd32(rc + 28) == 34);
+    CHECK(rd32(rc + 32) == QCOM_QRTR_RESUME_TX && rd32(rc + 36) == 1 && rd32(rc + 40) == 0x4201);
     /* without confirm_rx no answer; data to a port nobody has is counted */
     n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 2, msg, 3);
-    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && got.length == 3 && w.count == 4);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 3 && got.length == 3 && w.count == 5);
     n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 9, msg, 3);
-    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && q.rx_unrouted == 1);
+    CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 3 && q.rx_unrouted == 1);
 
     /* our data: padded to four bytes, size the unpadded length */
-    CHECK(qcom_qrtr_send_data(&q, 1, 5, 77, msg, 5) == 0 && w.length[4] == 40);
-    CHECK(rd32(w.packet[4] + 4) == QCOM_QRTR_DATA && rd32(w.packet[4] + 20) == 5 && rd32(w.packet[4] + 24) == 5 && rd32(w.packet[4] + 28) == 77);
-    CHECK(!memcmp(w.packet[4] + 32, msg, 5) && !w.packet[4][37] && !w.packet[4][38] && !w.packet[4][39]);
+    CHECK(qcom_qrtr_send_data(&q, 1, 5, 77, msg, 5) == 0 && w.length[5] == 40);
+    CHECK(rd32(w.packet[5] + 4) == QCOM_QRTR_DATA && rd32(w.packet[5] + 20) == 5 && rd32(w.packet[5] + 24) == 5 && rd32(w.packet[5] + 28) == 77);
+    CHECK(!memcmp(w.packet[5] + 32, msg, 5) && !w.packet[5][37] && !w.packet[5][38] && !w.packet[5][39]);
+    /* large packet up to 4096 bytes total (32B header + 4064B payload) */
+    static uint8_t big[4065];
+    big[0] = 0x5a; big[4063] = 0xa5;
+    CHECK(qcom_qrtr_send_data(&q, 0x4201, 5, 34, big, 4064) == 0 && w.length[6] == 4096);
+    CHECK(w.packet[6][32] == 0x5a && w.packet[6][4095] == 0xa5);
+    CHECK(qcom_qrtr_send_data(&q, 0x4201, 5, 34, big, 4065) == -1);
     w.refuse = 1;
     CHECK(qcom_qrtr_send_data(&q, 1, 5, 77, msg, 5) == -1 && q.tx_refused == 1);
     w.refuse = 0;

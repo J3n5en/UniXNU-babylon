@@ -39,7 +39,7 @@ extern "C" { volatile int32_t native_fp_stats[8]; }
 
 namespace {
 
-constexpr char kFpcTaFirmware[] = "/private/var/ngpu/firmware/qcom/sm8550/sheng/fpcsheng.mbn";
+constexpr char kFpcTaFirmware[] = "/private/var/ngpu/firmware/qcom/sm8550/sheng/fpcbab.mbn";
 constexpr int64_t kScmInterrupted = 1;
 constexpr int64_t kScmBusy = -12;
 constexpr uint32_t kFpQseeInBytes = 2560u * 1024u;  // 2.5 MiB: holds fpcsheng.mbn (~2.2 MiB) + invoke headers
@@ -490,7 +490,7 @@ void probeQseeChannel() {
         gFp.state.qsee_stage = ShengFpQseeFwMissing; return;
     }
     static const char *const kFpcTaPaths[] = {
-        "modem:fpcsheng",
+        "modem:fpcbab",
         kFpcTaFirmware,
     };
     void *file = nullptr;
@@ -520,7 +520,7 @@ void probeQseeChannel() {
     }
     gFp.state.qsee_fw_bytes = static_cast<uint32_t>(fwSize);
 
-    static const char kAppName[9] = "fpcsheng";
+    static const char kAppName[7] = "fpcbab";
     uint8_t distName[256];
     memset(distName, 0, sizeof distName);
     const qtee_buf_desc ib[2] = {

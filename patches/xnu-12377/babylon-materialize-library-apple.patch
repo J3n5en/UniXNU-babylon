@@ -1,0 +1,437 @@
+# Early-boot automatic /Library/Apple split materialization for macOS 27.3.
+# Ported strictly from part 3 of OPD2515 patch 0030 (parts 1-2 are already
+# handled by upstream UniXNU macos-owner-volume-group.patch).
+# Runs inside native_owner_macos_data_prepare() before firmlinks using
+# vfs_context_kernel() so SIP rootless.conf does not block replacing the
+# legacy Data template symlink with real Extensions/LaunchAgents/LaunchDaemons/
+# Receipts directories and a writable InstallerSandboxes directory.
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10170,6 +10170,416 @@
+ 	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
+ }
+ 
++#if XNU_TARGET_OS_OSX
++static int
++native_rosv_mkdir(struct nameidata *ndp, const char *path, mode_t mode, vfs_context_t ctx)
++{
++	NDINIT(ndp, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	int error = namei(ndp);
++	if (error != 0) {
++		return error;
++	}
++	vnode_t dvp = ndp->ni_dvp;
++	vnode_t vp = ndp->ni_vp;
++	if (vp != NULLVP) {
++		error = (vnode_vtype(vp) == VDIR) ? 0 : EEXIST;
++	} else {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_type, VDIR);
++		VATTR_SET(&va, va_mode, mode);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		error = vn_create(dvp, &vp, ndp, &va, 0, 0, NULL, ctx);
++	}
++	nameidone(ndp);
++	vnode_put(dvp);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	return error;
++}
++
++static int
++native_rosv_symlink(struct nameidata *ndp, const char *link_path, const char *target, vfs_context_t ctx)
++{
++	NDINIT(ndp, CREATE, OP_SYMLINK, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(link_path), ctx);
++	int error = namei(ndp);
++	if (error != 0) {
++		return error;
++	}
++	vnode_t dvp = ndp->ni_dvp;
++	vnode_t vp = ndp->ni_vp;
++	if (vp != NULLVP) {
++		error = 0;
++	} else {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_type, VLNK);
++		VATTR_SET(&va, va_mode, 0755);
++		VATTR_SET(&va, va_uid, 0);
++		VATTR_SET(&va, va_gid, 0);
++		error = VNOP_SYMLINK(dvp, &vp, &ndp->ni_cnd, &va, (char *)(uintptr_t)target, ctx);
++	}
++	nameidone(ndp);
++	vnode_put(dvp);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	return error;
++}
++
++static int
++native_rosv_unlink_symlink(struct nameidata *ndp, const char *path, vfs_context_t ctx)
++{
++	NDINIT(ndp, DELETE, OP_UNLINK, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	int error = namei(ndp);
++	if (error != 0) {
++		return error;
++	}
++	vnode_t dvp = ndp->ni_dvp;
++	vnode_t vp = ndp->ni_vp;
++	if (vp == NULLVP || vnode_vtype(vp) != VLNK) {
++		error = EINVAL;
++	} else {
++		error = vn_remove(dvp, &ndp->ni_vp, ndp, 0, NULL, ctx);
++		vp = ndp->ni_vp;
++	}
++	nameidone(ndp);
++	vnode_put(dvp);
++	if (vp != NULLVP) {
++		vnode_put(vp);
++	}
++	return error;
++}
++
++static bool
++native_rosv_is_symlink_to(const char *path, const char *expected, vfs_context_t ctx)
++{
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		return false;
++	}
++	bool match = false;
++	if (vnode_vtype(vp) == VLNK) {
++		char target[256];
++		uio_t auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		if (auio != NULL) {
++			uio_addiov(auio, CAST_USER_ADDR_T(target), sizeof(target) - 1);
++			if (VNOP_READLINK(vp, auio, ctx) == 0) {
++				size_t tlen = (sizeof(target) - 1) - (size_t)uio_resid(auio);
++				target[tlen] = '\0';
++				match = (strcmp(target, expected) == 0);
++			}
++			uio_free(auio);
++		}
++	}
++	vnode_put(vp);
++	return match;
++}
++
++static int
++native_rosv_copy_file(vnode_t src_vp, const char *dst_path, mode_t mode,
++    uint8_t *buf, uint32_t chunk, vfs_context_t ctx)
++{
++	int error = VNOP_OPEN(src_vp, FREAD, ctx);
++	if (error != 0) {
++		return error;
++	}
++	vnode_t dst_vp = NULLVP;
++	error = vnode_open(dst_path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, mode, 0, &dst_vp, ctx);
++	for (off_t off = 0; error == 0;) {
++		int resid = 0;
++		error = vn_rdwr(UIO_READ, src_vp, (caddr_t)buf, (int)chunk, off, UIO_SYSSPACE,
++		    IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		int got = (int)chunk - resid;
++		if (error != 0 || got <= 0) {
++			break;
++		}
++		error = vn_rdwr(UIO_WRITE, dst_vp, (caddr_t)buf, got, off, UIO_SYSSPACE,
++		    IO_NOAUTH | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (error == 0 && resid != 0) {
++			error = EIO;
++		}
++		off += got;
++	}
++	if (dst_vp != NULLVP) {
++		if (error == 0) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_mode, mode);
++			VATTR_SET(&va, va_uid, 0);
++			VATTR_SET(&va, va_gid, 0);
++			error = vnode_setattr(dst_vp, &va, ctx);
++		}
++		if (error == 0) {
++			error = VNOP_FSYNC(dst_vp, MNT_WAIT, ctx);
++		}
++		int cerr = vnode_close(dst_vp, FWRITE, ctx);
++		if (error == 0) {
++			error = cerr;
++		}
++	}
++	VNOP_CLOSE(src_vp, FREAD, ctx);
++	return error;
++}
++
++/* Iterative directory tree copy (avoids deep kernel stack recursion on APFS). */
++static int
++native_rosv_copy_tree(struct nameidata *ndp, const char *src_root, const char *dst_root,
++    vfs_context_t ctx)
++{
++	enum { kPoolBytes = 256 * 1024, kMaxDirs = 2048, kEntBytes = 16 * 1024, kChunkBytes = 64 * 1024 };
++	char *pool = kalloc_data(kPoolBytes, Z_WAITOK);
++	uint32_t *offs = kalloc_data(kMaxDirs * sizeof(uint32_t), Z_WAITOK);
++	uint8_t *entries = kalloc_data(kEntBytes, Z_WAITOK);
++	uint8_t *buf = kalloc_data(kChunkBytes, Z_WAITOK);
++	char *src_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	char *dst_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++	int error = 0;
++
++	if (!pool || !offs || !entries || !buf || !src_path || !dst_path) {
++		error = ENOMEM;
++		goto out;
++	}
++
++	error = native_rosv_mkdir(ndp, dst_root, 0755, ctx);
++	if (error != 0) {
++		goto out;
++	}
++
++	uint32_t pool_used = 1, q_head = 0, q_tail = 1;
++	pool[0] = '\0';
++	offs[0] = 0;
++
++	while (q_head < q_tail && error == 0) {
++		const char *rel = pool + offs[q_head++];
++		if (rel[0] == '\0') {
++			strlcpy(src_path, src_root, MAXPATHLEN);
++			strlcpy(dst_path, dst_root, MAXPATHLEN);
++		} else {
++			snprintf(src_path, MAXPATHLEN, "%s/%s", src_root, rel);
++			snprintf(dst_path, MAXPATHLEN, "%s/%s", dst_root, rel);
++		}
++		size_t dst_base = strlen(dst_path);
++		size_t rel_len = strlen(rel);
++
++		vnode_t dir_vp = NULLVP;
++		error = vnode_lookup(src_path, VNODE_LOOKUP_NOFOLLOW, &dir_vp, ctx);
++		if (error != 0) {
++			break;
++		}
++		error = VNOP_OPEN(dir_vp, FREAD, ctx);
++		if (error != 0) {
++			vnode_put(dir_vp);
++			break;
++		}
++
++		off_t off = 0;
++		int eof = 0;
++		while (error == 0 && !eof) {
++			uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++			if (!uio) {
++				error = ENOMEM;
++				break;
++			}
++			uio_addiov(uio, CAST_USER_ADDR_T(entries), kEntBytes);
++			int cnt = 0;
++			error = vnode_readdir64(dir_vp, uio, VNODE_READDIR_EXTENDED, &eof, &cnt, ctx);
++			uint32_t filled = kEntBytes - (uint32_t)uio_resid(uio);
++			off = uio_offset(uio);
++			uio_free(uio);
++			if (error != 0 || filled == 0) {
++				break;
++			}
++			for (uint32_t at = 0; at + offsetof(struct direntry, d_name) < filled && error == 0;) {
++				struct direntry *de = (struct direntry *)(entries + at);
++				if (de->d_reclen == 0 || at + de->d_reclen > filled) {
++					error = EINVAL;
++					break;
++				}
++				at += de->d_reclen;
++				const char *name = de->d_name;
++				size_t nlen = strlen(name);
++				if (de->d_ino == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
++					continue;
++				}
++				if (dst_base + 1 + nlen >= MAXPATHLEN) {
++					error = ENAMETOOLONG;
++					break;
++				}
++				dst_path[dst_base] = '/';
++				memcpy(dst_path + dst_base + 1, name, nlen + 1);
++
++				vnode_t child = NULLVP;
++				error = vnode_lookupat(name, VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOCROSSMOUNT,
++				    &child, ctx, dir_vp);
++				if (error != 0) {
++					break;
++				}
++				struct vnode_attr va;
++				VATTR_INIT(&va);
++				VATTR_WANTED(&va, va_mode);
++				error = vnode_getattr(child, &va, ctx);
++				mode_t mode = VATTR_IS_SUPPORTED(&va, va_mode) ? (mode_t)(va.va_mode & 0777) : 0644;
++				if (error == 0) {
++					enum vtype vt = vnode_vtype(child);
++					if (vt == VDIR) {
++						error = native_rosv_mkdir(ndp, dst_path, mode ? mode : 0755, ctx);
++						if (error == 0) {
++							size_t need = (rel_len ? rel_len + 1 : 0) + nlen + 1;
++							if (q_tail >= kMaxDirs || kPoolBytes - pool_used < need) {
++								error = ENOSPC;
++							} else {
++								offs[q_tail++] = pool_used;
++								if (rel_len > 0) {
++									memcpy(pool + pool_used, rel, rel_len);
++									pool[pool_used + rel_len] = '/';
++									memcpy(pool + pool_used + rel_len + 1, name, nlen + 1);
++								} else {
++									memcpy(pool + pool_used, name, nlen + 1);
++								}
++								pool_used += (uint32_t)need;
++							}
++						}
++					} else if (vt == VREG) {
++						error = native_rosv_copy_file(child, dst_path, mode, buf, kChunkBytes, ctx);
++					} else if (vt == VLNK) {
++						uio_t luio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++						if (!luio) {
++							error = ENOMEM;
++						} else {
++							uio_addiov(luio, CAST_USER_ADDR_T(buf), kChunkBytes - 1);
++							error = VNOP_READLINK(child, luio, ctx);
++							if (error == 0) {
++								size_t llen = (kChunkBytes - 1) - (size_t)uio_resid(luio);
++								buf[llen] = '\0';
++								error = native_rosv_symlink(ndp, dst_path, (const char *)buf, ctx);
++							}
++							uio_free(luio);
++						}
++					}
++				}
++				vnode_put(child);
++				dst_path[dst_base] = '\0';
++			}
++		}
++		VNOP_CLOSE(dir_vp, FREAD, ctx);
++		vnode_put(dir_vp);
++	}
++
++out:
++	if (dst_path) kfree_data(dst_path, MAXPATHLEN);
++	if (src_path) kfree_data(src_path, MAXPATHLEN);
++	if (buf) kfree_data(buf, kChunkBytes);
++	if (entries) kfree_data(entries, kEntBytes);
++	if (offs) kfree_data(offs, kMaxDirs * sizeof(uint32_t));
++	if (pool) kfree_data(pool, kPoolBytes);
++	return error;
++}
++
++static void
++native_owner_macos_materialize_library_apple(void)
++{
++	static const char kApplePath[] = "/System/Volumes/Data/Library/Apple";
++	static const char kTplApple[] = "/System/Library/Templates/Data/Library/Apple";
++	static const struct { const char *dst; const char *src; } kRealSubdirs[] = {
++		{ "/System/Volumes/Data/Library/Apple/System/Library/Extensions",
++		  "/System/Library/Templates/Data/Library/Apple/System/Library/Extensions" },
++		{ "/System/Volumes/Data/Library/Apple/System/Library/LaunchAgents",
++		  "/System/Library/Templates/Data/Library/Apple/System/Library/LaunchAgents" },
++		{ "/System/Volumes/Data/Library/Apple/System/Library/LaunchDaemons",
++		  "/System/Library/Templates/Data/Library/Apple/System/Library/LaunchDaemons" },
++		{ "/System/Volumes/Data/Library/Apple/System/Library/Receipts",
++		  "/System/Library/Templates/Data/Library/Apple/System/Library/Receipts" },
++	};
++	static const char kBomDst[] =
++	    "/System/Volumes/Data/Library/Apple/System/Library/Receipts/com.apple.files.data-template.bom";
++	static const char kBomSrc[] =
++	    "/System/Library/Templates/Data/Library/Apple/System/Library/Receipts/com.apple.files.data-template.bom";
++
++	vfs_context_t ctx = vfs_context_kernel();
++	bool need_top = native_rosv_is_symlink_to(kApplePath, kTplApple, ctx);
++	bool need_sub = false;
++	for (size_t i = 0; i < sizeof(kRealSubdirs) / sizeof(kRealSubdirs[0]); i++) {
++		if (native_rosv_is_symlink_to(kRealSubdirs[i].dst, kRealSubdirs[i].src, ctx)) {
++			need_sub = true;
++			break;
++		}
++	}
++	bool need_bom = native_rosv_is_symlink_to(kBomDst, kBomSrc, ctx);
++	if (!need_top && !need_sub && !need_bom) {
++		return;
++	}
++
++	struct nameidata *ndp = kalloc_type(struct nameidata, Z_WAITOK);
++	int error = 0;
++
++	if (need_top) {
++		error = native_rosv_unlink_symlink(ndp, kApplePath, ctx);
++		if (error != 0) {
++			printf("owner Data: Library/Apple unlink symlink failed (%d)\n", error);
++			kfree_type(struct nameidata, ndp);
++			return;
++		}
++		static const char *const kDirs[] = {
++			"/System/Volumes/Data/Library/Apple",
++			"/System/Volumes/Data/Library/Apple/System",
++			"/System/Volumes/Data/Library/Apple/System/Library",
++			"/System/Volumes/Data/Library/Apple/System/Library/InstallerSandboxes",
++		};
++		for (size_t i = 0; i < sizeof(kDirs) / sizeof(kDirs[0]) && error == 0; i++) {
++			error = native_rosv_mkdir(ndp, kDirs[i], 0755, ctx);
++		}
++		static const struct { const char *link; const char *dest; } kLinks[] = {
++			{ "/System/Volumes/Data/Library/Apple/Library",
++			  "/System/Library/Templates/Data/Library/Apple/Library" },
++			{ "/System/Volumes/Data/Library/Apple/usr",
++			  "/System/Library/Templates/Data/Library/Apple/usr" },
++			{ "/System/Volumes/Data/Library/Apple/System/Library/CoreServices",
++			  "/System/Library/Templates/Data/Library/Apple/System/Library/CoreServices" },
++			{ "/System/Volumes/Data/Library/Apple/System/Library/PrivateFrameworks",
++			  "/System/Library/Templates/Data/Library/Apple/System/Library/PrivateFrameworks" },
++		};
++		for (size_t i = 0; i < sizeof(kLinks) / sizeof(kLinks[0]) && error == 0; i++) {
++			error = native_rosv_symlink(ndp, kLinks[i].link, kLinks[i].dest, ctx);
++		}
++		for (size_t i = 0; i < sizeof(kRealSubdirs) / sizeof(kRealSubdirs[0]) && error == 0; i++) {
++			error = native_rosv_copy_tree(ndp, kRealSubdirs[i].src, kRealSubdirs[i].dst, ctx);
++		}
++		if (error != 0) {
++			(void)native_rosv_symlink(ndp, kApplePath, kTplApple, ctx);
++		}
++	} else {
++		for (size_t i = 0; i < sizeof(kRealSubdirs) / sizeof(kRealSubdirs[0]) && error == 0; i++) {
++			if (native_rosv_is_symlink_to(kRealSubdirs[i].dst, kRealSubdirs[i].src, ctx)) {
++				error = native_rosv_unlink_symlink(ndp, kRealSubdirs[i].dst, ctx);
++				if (error == 0) {
++					error = native_rosv_copy_tree(ndp, kRealSubdirs[i].src, kRealSubdirs[i].dst, ctx);
++				}
++			}
++		}
++		if (error == 0 && need_bom) {
++			vnode_t bsrc = NULLVP;
++			if (vnode_lookup(kBomSrc, VNODE_LOOKUP_NOFOLLOW, &bsrc, ctx) == 0) {
++				uint8_t *buf = kalloc_data(64 * 1024, Z_WAITOK);
++				if (buf != NULL) {
++					if (native_rosv_unlink_symlink(ndp, kBomDst, ctx) == 0) {
++						(void)native_rosv_copy_file(bsrc, kBomDst, 0644, buf, 64 * 1024, ctx);
++					}
++					kfree_data(buf, 64 * 1024);
++				}
++				vnode_put(bsrc);
++			}
++		}
++	}
++
++	kfree_type(struct nameidata, ndp);
++	printf("owner Data: materialized Library/Apple (top=%d sub=%d bom=%d status=%d)\n",
++	    need_top, need_sub, need_bom, error);
++}
++#endif /* XNU_TARGET_OS_OSX */
++
+ static int
+ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -10230,6 +10640,9 @@
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++#if XNU_TARGET_OS_OSX
++	if (!error) native_owner_macos_materialize_library_apple();
++#endif
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {

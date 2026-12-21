@@ -586,6 +586,342 @@ static const char d_fp_status[] BDE_DC = "Read-only FPC1020 fingerprint hardware
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fingerprint, "A",
             d_fp_status);
 
+extern volatile uint32_t babylon_disp_snap[64] __attribute__((weak_import));
+extern volatile uint32_t babylon_disp_ext[32] __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_closed __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_events __attribute__((weak_import));
+extern volatile uint32_t babylon_fold_gpio __attribute__((weak_import));
+extern volatile uint32_t babylon_active_display __attribute__((weak_import));
+extern volatile uint32_t babylon_sec_touch_stats[8] __attribute__((weak_import));
+extern volatile uint32_t babylon_wl2866d_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern int babylon_set_active_display(uint32_t mode) __attribute__((weak_import));
+extern uint32_t babylon_get_clamshell_mode(void);
+extern int babylon_set_clamshell_mode(uint32_t mode);
+extern void babylon_read_all_gpios(uint32_t out[7]) __attribute__((weak_import));
+extern volatile uint32_t babylon_mic_sel __attribute__((weak_import));
+extern int babylon_set_mic_src(uint32_t sel) __attribute__((weak_import));
+extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
+extern char native_qrtr_text[96] __attribute__((weak_import));
+extern volatile int32_t native_adsp_stats[16];
+extern char native_adsp_text[96];
+extern int native_legacy_dpu_direct_control(int set, int value);
+extern volatile uint32_t native_legacy_dpu_direct_tripped;
+extern volatile uint32_t native_legacy_outer_dpu_direct_enabled;
+extern volatile uint32_t native_legacy_outer_dpu_direct_tripped;
+extern volatile uint32_t native_ufs_dpu_state;
+extern uint32_t native_ufs_dpu_live(unsigned reg);
+extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_legacy_outer_direct[14];
+static int unixnu_babylon_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[1536];
+  size_t at = 0;
+  const volatile uint32_t *s = &babylon_disp_snap ? babylon_disp_snap : NULL;
+  const volatile uint32_t *e = &babylon_disp_ext ? babylon_disp_ext : NULL;
+  const volatile uint32_t *t = &babylon_sec_touch_stats ? babylon_sec_touch_stats : NULL;
+  const volatile uint32_t *w = &babylon_wl2866d_stats ? babylon_wl2866d_stats : NULL;
+  const volatile int32_t *a = &native_audio_stats ? native_audio_stats : NULL;
+  const volatile int32_t *bl = &native_backlight_stats ? native_backlight_stats : NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_cc[] BDE_DC =
+      "disp-cc: valid=%u gdsc=%x ahb=%x mdp=%x p0=%x p1=%x b0=%x/%x b1=%x/%x e0=%x e1=%x sec_off=%u\n";
+  static const char f_dsi[] BDE_DC =
+      "dsi0: ver=%x ctrl=%x st0=%x clk=%x/%x lane=%x dma=%x vid=%x\n"
+      "dsi1: ver=%x ctrl=%x st0=%x clk=%x/%x lane=%x dma=%x vid=%x\n";
+  static const char f_mdp[] BDE_DC =
+      "mdp: i1=%x/%x/%x/%x i2=%x/%x/%x/%x ctl0=%x/%x/%x ctl1=%x/%x/%x ctl2=%x/%x/%x ctl3=%x/%x/%x\n"
+      "pipes: p%u=%x@%x/%x p%u=%x@%x/%x\n";
+  static const char f_fold[] BDE_DC =
+      "disp-ext: d0s=%x/%x/%x d1s=%x/%x/%x lm=%x/%x/%x/%x c0=%x/%x/%x/%x c1=%x/%x/%x/%x dsc=%x/%x/%x/%x dcs=%u/%u\n"
+      "outer-pipe: p%u=%x@%x/%x p%u=%x setup=%x d1tot=%x mode=%u\n"
+      "wl2866d: st=%d id=%02x en=%02x->%02x cfg=%x err=%x\n"
+      "fold: closed=%u events=%u gpio17=%x pins 86=%x 87=%x 133=%x 178=%x 186=%x\n"
+      "sec-touch: st=%d id=%04x fw=%04x frames=%u ev=%u err=%u last=%u,%u\n"
+      "audio: st=%d dsp=%d amp=%d/%d/%d/%d\n"
+      "bl: st=%d dbv=%d fail=%d err=%d ok=%d\n";
+  int n = snprintf(text + at, sizeof text - at, f_cc,
+                   s ? s[0] : 0u, s ? s[1] : 0u, s ? s[2] : 0u, s ? s[3] : 0u,
+                   s ? s[4] : 0u, s ? s[5] : 0u, s ? s[6] : 0u, s ? s[7] : 0u,
+                   s ? s[8] : 0u, s ? s[9] : 0u, s ? s[10] : 0u, s ? s[11] : 0u, s ? s[62] : 0u);
+  if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  if (s && s[0] && at + 1 < sizeof text) {
+    n = snprintf(text + at, sizeof text - at, f_dsi,
+                 s[12], s[13], s[14], s[15], s[16], s[17], s[18], s[19],
+                 s[20], s[21], s[22], s[23], s[24], s[25], s[26], s[27]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    n = snprintf(text + at, sizeof text - at, f_mdp,
+                 s[28], s[29], s[30], s[31], s[32], s[33], s[34], s[35],
+                 s[36], s[37], s[38], s[39], s[40], s[41], s[42], s[43], s[44], s[45], s[46], s[47],
+                 s[48], s[49], s[50], s[51], s[52], s[53], s[54], s[55]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (at + 1 < sizeof text) {
+    n = snprintf(text + at, sizeof text - at, f_fold,
+                 e ? e[0] : 0u, e ? e[1] : 0u, e ? e[2] : 0u, e ? e[3] : 0u, e ? e[4] : 0u, e ? e[5] : 0u,
+                 e ? e[6] : 0u, e ? e[7] : 0u, e ? e[8] : 0u, e ? e[9] : 0u,
+                 e ? e[10] : 0u, e ? e[11] : 0u, e ? e[12] : 0u, e ? e[13] : 0u,
+                 e ? e[14] : 0u, e ? e[15] : 0u, e ? e[16] : 0u, e ? e[17] : 0u,
+                 e ? e[18] : 0u, e ? e[19] : 0u, e ? e[20] : 0u, e ? e[21] : 0u,
+                 e ? e[22] : 0u, e ? e[23] : 0u,
+                 e ? e[24] : 0u, e ? e[25] : 0u, e ? e[26] : 0u, e ? e[27] : 0u,
+                 e ? e[28] : 0u, e ? e[29] : 0u, e ? e[30] : 0u, e ? e[31] : 0u,
+                 &babylon_active_display ? babylon_active_display : 0u,
+                 w ? (int)w[0] : 0, w ? w[1] : 0u, w ? w[2] : 0u, w ? w[3] : 0u, w ? w[4] : 0u, w ? w[5] : 0u,
+                 &babylon_fold_closed ? babylon_fold_closed : 0u,
+                 &babylon_fold_events ? babylon_fold_events : 0u,
+                 &babylon_fold_gpio ? babylon_fold_gpio : (s ? s[56] : 0u),
+                 s ? s[57] : 0u, s ? s[58] : 0u, s ? s[59] : 0u, s ? s[60] : 0u, s ? s[61] : 0u,
+                 t ? (int)t[0] : 0, t ? t[1] : 0u, t ? t[2] : 0u, t ? t[3] : 0u,
+                 t ? t[4] : 0u, t ? t[5] : 0u, t ? t[6] : 0u, t ? t[7] : 0u,
+                 a ? a[0] : 0, a ? a[1] : 0, a ? a[2] : 0, a ? a[3] : 0, a ? a[4] : 0, a ? a[5] : 0,
+                 bl ? bl[0] : 0, bl ? bl[2] : 0, bl ? bl[5] : 0, bl ? bl[9] : 0, bl ? bl[15] : 0);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_qrtr_stats && at + 1 < sizeof text) {
+    static const char f_qrtr[] BDE_DC = "qrtr: st=%d node=%d svcs=%d [%s]\n";
+    int qn = snprintf(text + at, sizeof text - at, f_qrtr,
+                      native_qrtr_stats[0], native_qrtr_stats[8], native_qrtr_stats[9],
+                      &native_qrtr_text ? native_qrtr_text : "");
+    if (qn > 0) at += (size_t)qn < sizeof text - at ? (size_t)qn : sizeof text - at - 1;
+  }
+  if (at + 1 < sizeof text) {
+    static const char f_adsp[] BDE_DC =
+        "adsp: st=%d err=%d irq=%d slave=%x qmp=%x fw=%dK rdy=%dms scm=%d/%x [%.64s]\n";
+    int an = snprintf(text + at, sizeof text - at, f_adsp,
+                      native_adsp_stats[0], native_adsp_stats[1], native_adsp_stats[2], native_adsp_stats[3],
+                      native_adsp_stats[5], native_adsp_stats[7], native_adsp_stats[8],
+                      native_adsp_stats[13], native_adsp_stats[14], native_adsp_text);
+    if (an > 0) at += (size_t)an < sizeof text - at ? (size_t)an : sizeof text - at - 1;
+  }
+  if (at + 1 < sizeof text) {
+    static const char f_dpu[] BDE_DC =
+        "dpu-direct: en=%d trip=0x%x smmu=%x fsr=%x flips=%u late=%u boot=%u outer=%u/0x%x/%u/%u/%u\n";
+    int dn = snprintf(text + at, sizeof text - at, f_dpu,
+                      native_legacy_dpu_direct_control(0, 0),
+                      __atomic_load_n(&native_legacy_dpu_direct_tripped, __ATOMIC_ACQUIRE),
+                      native_ufs_dpu_state,
+                      native_ufs_dpu_live(1u),
+                      native_legacy_direct[0],
+                      native_legacy_direct[3],
+                      native_legacy_direct[8],
+                      __atomic_load_n(&native_legacy_outer_dpu_direct_enabled, __ATOMIC_ACQUIRE),
+                      __atomic_load_n(&native_legacy_outer_dpu_direct_tripped, __ATOMIC_ACQUIRE),
+                      native_legacy_outer_direct[0],
+                      native_legacy_outer_direct[3],
+                      native_legacy_outer_direct[8]);
+    if (dn > 0) at += (size_t)dn < sizeof text - at ? (size_t)dn : sizeof text - at - 1;
+  }
+#pragma clang diagnostic pop
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+static const char d_babylon_diag[] BDE_DC = "Read-only babylon display snapshot, Hall fold state, and secondary touch diagnostics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_diag, "A",
+            d_babylon_diag);
+
+static int unixnu_babylon_display SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int val = &babylon_active_display ? (int)babylon_active_display : 0;
+  int err = sysctl_handle_int(oidp, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val < 0 || val > 3) return EINVAL;
+  if (!&babylon_set_active_display) return ENOTSUP;
+  return babylon_set_active_display((uint32_t)val) == 0 ? 0 : EIO;
+}
+static const char d_babylon_disp[] BDE_DC = "Active babylon display (0=inner, 1=outer native 1080x2520, 2=mirror, 3=dual native)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_display, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_display, "I",
+            d_babylon_disp);
+
+extern int native_legacy_dpu_pcc_diag(char *buf, size_t cap) __attribute__((weak_import));
+extern int native_legacy_dpu_pcc_control(const char *cmd) __attribute__((weak_import));
+static int unixnu_dpu_pcc SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[384];
+  buf[0] = 0;
+  if (&native_legacy_dpu_pcc_diag) {
+    native_legacy_dpu_pcc_diag(buf, sizeof buf);
+  } else {
+    strlcpy(buf, "unavailable", sizeof buf);
+  }
+  int err = sysctl_handle_string(oidp, buf, sizeof buf, req);
+  if (err || !req->newptr) return err;
+  if (!&native_legacy_dpu_pcc_control) return ENOTSUP;
+  int rc = native_legacy_dpu_pcc_control(buf);
+  return rc == 0 ? 0 : (rc == -19 ? ENODEV : EINVAL);
+}
+static const char d_dpu_pcc[] BDE_DC = "SM8550 DPU 9.0 DSPP PCC Night Shift status and test control (off/on/test/clear/R,G,B)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu_pcc, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_dpu_pcc, "A",
+            d_dpu_pcc);
+
+extern int babylon_camera_diag(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_camera_control(const char *cmd) __attribute__((weak_import));
+static int unixnu_babylon_camera SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[384];
+  buf[0] = 0;
+  if (&babylon_camera_diag) {
+    babylon_camera_diag(buf, sizeof buf);
+  } else {
+    strlcpy(buf, "unavailable", sizeof buf);
+  }
+  const int err = sysctl_handle_string(oidp, buf, sizeof buf, req);
+  if (err || !req->newptr) return err;
+  if (!&babylon_camera_control) return ENOTSUP;
+  const int rc = babylon_camera_control(buf);
+  return rc == 0 ? 0 : EINVAL;
+}
+static const char d_babylon_cam[] BDE_DC = "SM8550 Spectra 680 camera status and runtime control (rot=f:N,r:N flip=f:0|1,r:0|1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_camera, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_camera, "A",
+            d_babylon_cam);
+
+extern size_t babylon_uvc_diag(char *buf, size_t cap) __attribute__((weak_import));
+static int unixnu_babylon_uvc SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[256];
+  buf[0] = 0;
+  if (&babylon_uvc_diag) {
+    babylon_uvc_diag(buf, sizeof buf);
+  } else {
+    static const char kUvcOff[] BDE_DC = "unavailable";
+    strlcpy(buf, kUvcOff, sizeof buf);
+  }
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+static const char d_babylon_uvc[] BDE_DC = "Pure-kernel Virtual UVC 1.1 camera telemetry (active port, frames, drops, open/close, avg ISP us)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_uvc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_uvc, "A",
+            d_babylon_uvc);
+
+extern int babylon_usb_otg_control(const char *cmd) __attribute__((weak_import));
+extern size_t babylon_usb_otg_format_status(char *out, size_t cap) __attribute__((weak_import));
+static int unixnu_babylon_otg SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[160];
+  buf[0] = 0;
+  if (req->oldptr || !req->newptr) {
+    if (&babylon_usb_otg_format_status) {
+      babylon_usb_otg_format_status(buf, sizeof buf);
+    } else {
+      static const char kDef[] BDE_DC = "mode=0 active=0 conn=0 dfp=0 vbus=-1 ma=-1 idle=0 timeout=600 fault=6";
+      strlcpy(buf, kDef, sizeof buf);
+    }
+    const int rerr = SYSCTL_OUT(req, buf, strlen(buf) + 1);
+    if (rerr || !req->newptr) return rerr;
+  }
+  if (!&babylon_usb_otg_control) return ENOTSUP;
+  if (req->newlen == 0 || req->newlen >= sizeof buf) return EINVAL;
+  const int werr = SYSCTL_IN(req, buf, req->newlen);
+  if (werr) return werr;
+  if (req->newlen == sizeof(int32_t)) {
+    int32_t iv = -1;
+    memcpy(&iv, buf, sizeof iv);
+    if (iv >= 0 && iv <= 2) {
+      buf[0] = (char)('0' + iv);
+      buf[1] = 0;
+      return babylon_usb_otg_control(buf);
+    }
+  }
+  buf[req->newlen] = 0;
+  return babylon_usb_otg_control(buf);
+}
+static const char d_babylon_otg[] BDE_DC = "USB-C OTG runtime switch (0=off, 1=USB2+5V, 2=USB3+5V, timeout=N) with PD/DFP interlock";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_otg, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_otg, "A",
+            d_babylon_otg);
+
+extern size_t babylon_reboot_format_status(char *out, size_t cap);
+extern int babylon_reboot_target(const char *target_str);
+static int unixnu_babylon_reboot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[128];
+  buf[0] = 0;
+  if (req->oldptr || !req->newptr) {
+    babylon_reboot_format_status(buf, sizeof buf);
+    const int rerr = SYSCTL_OUT(req, buf, strlen(buf) + 1);
+    if (rerr || !req->newptr) return rerr;
+  }
+  if (req->newlen == 0 || req->newlen >= sizeof buf) return EINVAL;
+  const int werr = SYSCTL_IN(req, buf, req->newlen);
+  if (werr) return werr;
+  buf[req->newlen] = 0;
+  return babylon_reboot_target(buf);
+}
+static const char d_babylon_reboot[] BDE_DC = "One-shot reboot target via PMK8550 SDAM 0x7148/0x7149 (hyperos/macos/fastboot)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_reboot, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_reboot, "A",
+            d_babylon_reboot);
+
+extern size_t babylon_boot_guard_format_status(char *out, size_t cap);
+static int unixnu_babylon_bootguard SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[128];
+  buf[0] = 0;
+  babylon_boot_guard_format_status(buf, sizeof buf);
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+static const char d_babylon_bg[] BDE_DC = "Fail-closed PMK8550 SDAM 0x71b8..0x71bb Boot Guard telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_bootguard, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_bootguard, "A",
+            d_babylon_bg);
+
+extern size_t babylon_ulps_format_status(char *out, size_t cap) __attribute__((weak_import));
+extern int babylon_ulps_set_enabled(int on) __attribute__((weak_import));
+static int unixnu_babylon_ulps SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[160];
+  buf[0] = 0;
+  if (req->oldptr || !req->newptr) {
+    if (&babylon_ulps_format_status) {
+      babylon_ulps_format_status(buf, sizeof buf);
+    } else {
+      static const char kOff[] BDE_DC = "enabled=0 grace_ms=3000 dsi0=0 dsi1=0 enters=0/0 exits=0/0 fails=0/0 clamshell_guards=0";
+      strlcpy(buf, kOff, sizeof buf);
+    }
+    const int rerr = SYSCTL_OUT(req, buf, strlen(buf) + 1);
+    if (rerr || !req->newptr) return rerr;
+  }
+  if (!&babylon_ulps_set_enabled) return ENOTSUP;
+  if (req->newlen == 0 || req->newlen >= sizeof buf) return EINVAL;
+  const int werr = SYSCTL_IN(req, buf, req->newlen);
+  if (werr) return werr;
+  buf[req->newlen] = 0;
+  if (buf[0] == '0' && (buf[1] == 0 || buf[1] == '\n')) return babylon_ulps_set_enabled(0) == 0 ? 0 : EIO;
+  if (buf[0] == '1' && (buf[1] == 0 || buf[1] == '\n')) return babylon_ulps_set_enabled(1) == 0 ? 0 : EIO;
+  return EINVAL;
+}
+static const char d_babylon_ulps[] BDE_DC = "OLED DSI0/DSI1 ULPS low-power sleep & 3s lockscreen grace status/control (0/1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_ulps, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_ulps, "A",
+            d_babylon_ulps);
+
+static int unixnu_babylon_gpio SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&babylon_read_all_gpios) return ENOTSUP;
+  uint32_t g[7];
+  babylon_read_all_gpios(g);
+  char text[128];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_gpio[] BDE_DC = "%08x %08x %08x %08x %08x %08x %08x\n";
+  int n = snprintf(text, sizeof text, f_gpio, g[0], g[1], g[2], g[3], g[4], g[5], g[6]);
+#pragma clang diagnostic pop
+  if (n <= 0) return EIO;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_babylon_gpio[] BDE_DC = "Read-only TLMM GPIO 0..209 input bitmask (skipping reserved 32..39)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_gpio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_gpio, "A",
+            d_babylon_gpio);
+
+static int unixnu_babylon_mic SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int val = &babylon_mic_sel ? (int)babylon_mic_sel : 1;
+  int err = sysctl_handle_int(oidp, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val < 1 || val > 5) return EINVAL;
+  if (!&babylon_set_mic_src) return ENOTSUP;
+  return babylon_set_mic_src((uint32_t)val) == 0 ? 0 : EIO;
+}
+static const char d_babylon_mic[] BDE_DC = "Active babylon analog mic source (1=AMIC1, 2=AMIC2, 3=AMIC3, 4=AMIC4, 5=AMIC5)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_mic, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_mic, "I",
+            d_babylon_mic);
+
 #include "ShengPowerPolicy.h"
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
@@ -598,6 +934,7 @@ extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+extern size_t native_ufs_hw_diag_text(char *buf, size_t cap);
 extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
@@ -666,6 +1003,20 @@ static int unixnu_panel_off_park SYSCTL_HANDLER_ARGS {
 static const char d_panel_off_park[] BDE_DC = "Panel-off scheduler core-parking mode (0=off, 1=0x07 E-cores, 2=0x01 CPU0)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_panel_off_park, "I", d_panel_off_park);
+
+static int unixnu_dpu_direct SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_legacy_dpu_direct_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = native_legacy_dpu_direct_control(1, value);
+  return rc == 0 ? 0 : (rc == -16 ? EBUSY : (rc == -19 ? ENODEV : EINVAL));
+}
+static const char d_dpu_direct[] BDE_DC = "Runtime DPU direct scanout toggle (0=force boot/GPU copy, 1=allow direct)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu_direct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dpu_direct, "I", d_dpu_direct);
 
 static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -759,6 +1110,18 @@ static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
 static const char d_ufs_readv[] BDE_DC = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
+static int unixnu_ufs_hw_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[512];
+  text[0] = '\0';
+  const size_t length = native_ufs_hw_diag_text(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_ufs_hw_diag[] BDE_DC = "Live UFS HC registers, UniPro gear/lanes, power/BKOPS and WriteBooster state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_hw_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_hw_diag, "A", d_ufs_hw_diag);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -869,6 +1232,125 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);
+
+extern int babylon_sensors_format_diag(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_sensors_format_hinge(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_sensors_format_orient(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_sensors_format_als(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_sensors_format_als_color(char *buf, size_t cap) __attribute__((weak_import));
+extern int babylon_sensors_get_auto_fold(void) __attribute__((weak_import));
+extern void babylon_sensors_set_auto_fold(int enable) __attribute__((weak_import));
+extern unsigned native_legacy_get_vsync_hz(void) __attribute__((weak_import));
+extern int native_legacy_set_vsync_hz(unsigned hz) __attribute__((weak_import));
+
+static int unixnu_babylon_sns_str(struct sysctl_req *req, int (*fmt)(char *, size_t), size_t cap) {
+  if (!fmt) return ENOTSUP;
+  if (cap > 256) {
+    char *text = IOMallocData(cap);
+    if (!text) return ENOMEM;
+    const int n = fmt(text, cap);
+    int rc = ENOTSUP;
+    if (n > 0) {
+      const size_t len = (size_t)n < cap ? (size_t)n : cap - 1;
+      text[len] = 0;
+      rc = SYSCTL_OUT(req, text, len + 1);
+    }
+    IOFreeData(text, cap);
+    return rc;
+  }
+  char text[256];
+  const size_t lim = cap < sizeof text ? cap : sizeof text;
+  const int n = fmt(text, lim);
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < lim ? (size_t)n : lim - 1;
+  text[len] = 0;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+
+static int unixnu_babylon_sensors SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return unixnu_babylon_sns_str(req, &babylon_sensors_format_diag ? babylon_sensors_format_diag : NULL, 1536);
+}
+static const char d_babylon_sns[] BDE_DC = "Read-only babylon ADSP SSC sensor hub diagnostics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_sensors, "A", d_babylon_sns);
+
+static int unixnu_babylon_hinge SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return unixnu_babylon_sns_str(req, &babylon_sensors_format_hinge ? babylon_sensors_format_hinge : NULL, 160);
+}
+static const char d_babylon_hinge[] BDE_DC = "Read-only babylon foldable hinge angle and fold state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_hinge, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_hinge, "A", d_babylon_hinge);
+
+static int unixnu_babylon_orient SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return unixnu_babylon_sns_str(req, &babylon_sensors_format_orient ? babylon_sensors_format_orient : NULL, 160);
+}
+static const char d_babylon_orient[] BDE_DC = "Read-only babylon 4-way orientation and accelerometer telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_orient, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_orient, "A", d_babylon_orient);
+
+static int unixnu_babylon_als SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return unixnu_babylon_sns_str(req, &babylon_sensors_format_als ? babylon_sensors_format_als : NULL, 160);
+}
+static const char d_babylon_als[] BDE_DC = "Read-only babylon ambient light sensor (lux) telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_als, "A", d_babylon_als);
+
+static int unixnu_babylon_als_color SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return unixnu_babylon_sns_str(req, &babylon_sensors_format_als_color ? babylon_sensors_format_als_color : NULL, 640);
+}
+static const char d_babylon_als_color[] BDE_DC = "Read-only babylon Color-ALS / True Tone spectral CCT telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_als_color, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_als_color, "A", d_babylon_als_color);
+
+static int unixnu_babylon_auto_fold SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&babylon_sensors_get_auto_fold || !&babylon_sensors_set_auto_fold) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = babylon_sensors_get_auto_fold() ? 1 : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  babylon_sensors_set_auto_fold(value);
+  return 0;
+}
+static const char d_babylon_autofold[] BDE_DC = "Enable automatic inner/outer screen switch on fold (0=off, 1=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_auto_fold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_auto_fold, "I", d_babylon_autofold);
+
+static int unixnu_babylon_clamshell SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int val = (int)babylon_get_clamshell_mode();
+  const int err = sysctl_handle_int(oidp, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val < 0 || val > 2) return EINVAL;
+  return babylon_set_clamshell_mode((uint32_t)val) == 0 ? 0 : EINVAL;
+}
+static const char d_babylon_clamshell[] BDE_DC = "Inner display hide mode when folded (0=off, 1=IOPMrootDomain clamshell, 2=main hotplug)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_clamshell, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_babylon_clamshell, "I", d_babylon_clamshell);
+
+static int unixnu_vsync_hz SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_legacy_get_vsync_hz || !&native_legacy_set_vsync_hz) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)native_legacy_get_vsync_hz();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 60 && value != 120) return EINVAL;
+  return native_legacy_set_vsync_hz((unsigned)value) == 0 ? 0 : EINVAL;
+}
+static const char d_vsync_hz[] BDE_DC = "Runtime display VSync cadence in Hz (60 or 120; software/IOMFB pacing)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_vsync_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_vsync_hz, "I", d_vsync_hz);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
@@ -1224,7 +1706,6 @@ extern volatile uint32_t native_legacy_frame_lag[8] __attribute__((weak_import))
 extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
-extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
@@ -1312,7 +1793,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
            (unsigned long long)c[7], (unsigned)c[6]);
   }
-  if (&native_legacy_direct) {
+  {
     static const char f_dir[] BL_DC_STR =
       "[direct scanout] flips=%u mapped=%u mapfail=%u latch>50ms=%u max=%uus mean=%uus released=%u copied=%u to_boot=%u held=%u total=%uus longest=%uus waits>=250ms=%u waits>=8ms=%u\n";
     const volatile uint32_t *d = native_legacy_direct;
@@ -1472,7 +1953,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            (int32_t)sheng_wifi_sleep_stats[5]);
   }
   if (&native_ufs_stats_text) {
-    char urow[384];
+    char urow[448];
     urow[0] = '\0';
     native_ufs_stats_text(urow, sizeof urow);
     if (urow[0]) {

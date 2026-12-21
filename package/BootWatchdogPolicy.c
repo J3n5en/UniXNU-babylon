@@ -14,7 +14,10 @@ static int policy_step(const char *stage, int result) {
  if (&boot_log_startup_result) boot_log_startup_result(stage, result);
  return result;
 }
-#define POLICY_CALL(stage, expression) (policy_step(stage " enter", 0), policy_step(stage " returned", (expression)))
+#define POLICY_CALL(stage, expression) ({ \
+ static const char _pe[] __attribute__((section("__DATA_CONST,__const"))) = stage " enter"; \
+ static const char _pr[] __attribute__((section("__DATA_CONST,__const"))) = stage " returned"; \
+ policy_step(_pe, 0); policy_step(_pr, (expression)); })
 
 static const char policy_head[] __attribute__((section("__DATA_CONST,__const"))) =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -78,15 +81,21 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // a name with a space (the "AirPlay Receiver" app) cannot be listed, as the boot arguments are split at spaces.
 // ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    "disable-jobs=com.apple.ReportMemoryException "
+#else
+    "disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException "
+#endif
+    "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd"
-    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 awdl=1 babylon-sns=1 kernel_stack_pages=2"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.cameracaptured,com.apple.ReportMemoryException";
+ "com.apple.ReportMemoryException";
 #endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
@@ -94,9 +103,11 @@ volatile int sheng_watchdog_policy_status=-1;
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
 // iPadOS writes them again when Setup finishes, so later boots do not show it. Absent files are fine.
 static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
- static const char *const files[]={
-  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
-  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist"};
+ static const char f_pb0[] __attribute__((section("__DATA_CONST,__const"))) =
+  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist";
+ static const char f_pb1[] __attribute__((section("__DATA_CONST,__const"))) =
+  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist";
+ const char *const files[]={f_pb0,f_pb1};
  for(unsigned i=0;i<sizeof(files)/sizeof(files[0]);++i) {
   int32_t result=0;
   int error=copyout(files[i],scratch,strlen(files[i])+1);
@@ -151,10 +162,14 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(reset==2)setup=1;
  if(setup==1 && (error=sheng_boot_setup_reset(p,scratch))) {
   sheng_watchdog_policy_status=error;
-  printf("sheng setup flags reset failed: %d\n",error);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char m_sr_fail[] __attribute__((section("__DATA_CONST,__const"))) = "sheng setup flags reset failed: %d\n";
+  printf(m_sr_fail,error);
+#pragma clang diagnostic pop
   return error;
  }
- if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
+ if(setup==1){static const char m_sr_ok[] __attribute__((section("__DATA_CONST,__const"))) = "sheng setup flags reset: Hello page on this boot\n";printf("%s",m_sr_ok);}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
  const int has_macos_defaults=1;
 #else
@@ -165,7 +180,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(enabled && strlcat(policy,policy_watchdogd,sizeof(policy))>=sizeof(policy))return EINVAL;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  if(lite==2) {
-  const char *icon_agent="com.apple.iconservices.iconservicesagent";
+  static const char icon_agent_s[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.iconservices.iconservicesagent";
+  const char *icon_agent=icon_agent_s;
   if((error=append_job(&icon_agent)))return error;
  }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -182,8 +198,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  }
  for(const char *c=enable_jobs;*c;) {if((error=append_job_state(&c,0)))return error;}
  if(strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy))return EINVAL;
- const char *directory="/private/var/db/com.apple.xpc.launchd";
- const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ static const char directory[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/db/com.apple.xpc.launchd";
+ static const char path[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/db/com.apple.xpc.launchd/disabled.plist";
  if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
  struct mkdir_args md={.path=scratch,.mode=0755};
  error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
@@ -219,7 +235,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(fd>=0){struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));if(!error)error=e;}
  // A real empty migration marker selects the qualified modern override loader.
  if(!error) {
-  const char *marker="/private/var/db/com.apple.xpc.launchd/disabled.migrated";
+  static const char marker[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/db/com.apple.xpc.launchd/disabled.migrated";
   error=copyout(marker,scratch,strlen(marker)+1);
   if(!error) {
    struct open_args mark={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
@@ -229,7 +245,11 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   }
  }
  sheng_watchdog_policy_status=error;
- if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
- printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+ if(lite==2 && !error){static const char m_l2[] __attribute__((section("__DATA_CONST,__const"))) = "sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n";printf("%s",m_l2);}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+ static const char m_wd[] __attribute__((section("__DATA_CONST,__const"))) = "sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n";
+ printf(m_wd,error);
+#pragma clang diagnostic pop
  return error;
 }

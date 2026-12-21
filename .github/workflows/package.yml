@@ -22,6 +22,14 @@ on:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
         default: ""
+      uefi_repo:
+        description: "UEFI repository (upstream uefi-sheng >= e0dcc114 supports dynamic 16 GiB RAM)"
+        type: string
+        default: "UniXNU/uefi-sheng"
+      uefi_ref:
+        description: "UEFI branch or commit"
+        type: string
+        default: "e0dcc1144a02979a356271fa620bddb945475460"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
@@ -104,7 +112,7 @@ jobs:
             echo "cfg_dir=$CFG_DIR"
             echo "effective_page=$EFFECTIVE_PAGE"
             echo "uses_seed=$USES_SEED"
-            echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
+            echo "work_dir=UniXNU/out/babylon/$OS_DIR/$CFG_DIR"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
@@ -124,8 +132,8 @@ jobs:
           path: NativeMetal
       - uses: actions/checkout@v4
         with:
-          repository: UniXNU/uefi-sheng
-          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          repository: ${{ inputs.uefi_repo }}
+          ref: ${{ inputs.uefi_ref }}
           path: uefi-sheng
           submodules: false
 

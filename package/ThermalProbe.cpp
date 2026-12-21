@@ -85,6 +85,33 @@ volatile uint8_t gBusy;                 // one sampler at a time: a second calle
 unsigned gPeriodMs;
 uint64_t gLastAbs, gLastIdle[kCpus];
 thermal_limit gLimit[3];
+// Emergency thermal runaway shutdown guard: 5 consecutive samples with die >= 120.0 C -> PSCI SYSTEM_OFF.
+constexpr int32_t kEmergencyShutdownMc = 120000;
+constexpr uint32_t kEmergencyShutdownStreak = 5u;
+uint32_t gEmergencyHotStreak = 0u;
+
+void checkEmergencyThermalShutdown(const int32_t now[THERMAL_GROUPS]) {
+    int32_t maxDie = THERMAL_NONE;
+    static const unsigned kDieGroups[] = {
+        THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2,
+        THERMAL_GROUP_CPUSS, THERMAL_GROUP_GPU
+    };
+    for (unsigned i = 0; i < sizeof(kDieGroups) / sizeof(kDieGroups[0]); ++i) {
+        const int32_t v = now[kDieGroups[i]];
+        if (v != THERMAL_NONE && (maxDie == THERMAL_NONE || v > maxDie)) maxDie = v;
+    }
+    if (maxDie != THERMAL_NONE && maxDie >= kEmergencyShutdownMc) {
+        if (++gEmergencyHotStreak >= kEmergencyShutdownStreak) {
+            IOLog("[thermal] EMERGENCY SHUTDOWN: die=%d mC >= %d mC for %u consecutive samples; invoking PSCI SYSTEM_OFF\n",
+                  maxDie, kEmergencyShutdownMc, gEmergencyHotStreak);
+            register uint64_t x0 __asm__("x0") = 0x84000008ULL; // PSCI_0_2_FN_SYSTEM_OFF
+            __asm__ volatile("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+            for (;;) __asm__ volatile("wfi");
+        }
+    } else {
+        gEmergencyHotStreak = 0u;
+    }
+}
 
 bool mapWindow(Window &w, uint64_t base) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, THERMAL_WINDOW);
@@ -122,6 +149,7 @@ void sampleTemperatures() {
         native_thermal_now[g] = now[g];
         if (now[g] != THERMAL_NONE && (native_thermal_peak[g] == THERMAL_NONE || now[g] > native_thermal_peak[g])) native_thermal_peak[g] = now[g];
     }
+    checkEmergencyThermalShutdown(now);
 }
 
 // The busiest CPU of each domain over the time since the last sample, in per mille; false when there is no interval to measure over.

@@ -791,6 +791,81 @@ int main(void)
         board_answers = 0;
     }
 
+    /* Wave 2B: Standard unverified USB-PD (port 6..8) ICL lift safely raises artificially under-clamped ADSP ICL
+     * up to min(BmUsbMax, pd_icl_max_ua <= 3000 mA), strictly blocked by 80% XM_PROP_SMART_CHG bypass, thermal
+     * throttling (BmThermalLevel > 0), verified MiPPS (BmPdVerified != 0), or pd_icl_max_ua == 0. */
+    {
+        board_answers = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        board[0x18] = 0; /* BmPdVerified = 0 */
+        board[0x4b] = 0; /* BmThermalLevel = 0 */
+        battery[0] = 1; battery[1] = 1; battery[2] = 1; battery[4] = 5000; battery[9] = -1200000;
+        usb[0] = 1; usb[1] = 9000000; usb[4] = 2500000; usb[5] = 1200000; usb[6] = 6; usb[7] = 6;
+        usb_set_count = 0; usb_set_result = 0;
+
+        /* 1. Unverified 9V/2.5A PD with ADSP ICL stuck at 1.2A -> lifts ICL to 2.5A. */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.limit_due == 2500000u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET &&
+              le32(request + 16) == 5 && le32(request + 20) == 2500000u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && usb[5] == 2500000);
+        run_cycle(&b);
+        CHECK(b.limit_due == 0u && usb_set_count == 1u);
+
+        /* 2. Offered 5A is clamped to SHENG_BATTMGR_PD_ICL_MAX_UA (3.0A). */
+        usb[4] = 5000000; usb[5] = 1200000;
+        sheng_battmgr_init(&b);
+        b.pd_icl_max_ua = 4500000u; /* even an oversized setting clamps to 3A ceiling */
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.limit_due == SHENG_BATTMGR_PD_ICL_MAX_UA);
+
+        /* 3. Blocked when 80% hardware bypass (XM_PROP_SMART_CHG) is active. */
+        usb[4] = 3000000; usb[5] = 1200000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        b.limit_due = 0; /* clear initial pre-limit check */
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_SMART_CHG);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && b.limit_due == 0u);
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(b.limit_due == 0u);
+
+        /* 4. Blocked when BmThermalLevel > 0 (OP_BATTERY_GET property 10). */
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        battery[10] = 3;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.limit_due == 0u);
+        battery[10] = 0;
+
+        /* 5. Blocked when BmPdVerified != 0 (verified MiPPS charge pump owns current). */
+        board[0x18] = 1;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.limit_due == 0u);
+        board[0x18] = 0;
+
+        /* 6. Disabled cleanly when pd_icl_max_ua == 0 (e.g. usb-pd-icl-ma=0). */
+        sheng_battmgr_init(&b);
+        b.pd_icl_max_ua = 0u;
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        CHECK(b.limit_due == 0u);
+
+        board_answers = 0;
+    }
+
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }

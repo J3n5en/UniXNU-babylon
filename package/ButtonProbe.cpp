@@ -23,6 +23,12 @@ extern "C" {
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" void babylon_ulps_wake_active(void) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void babylon_root_report_user_input(IOPMrootDomain *root)
+    __asm__("__ZN14IOPMrootDomain15reportUserInputEv");
+#endif
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -49,6 +55,8 @@ int gSwallowPower;
 // Set with it: the thread asks the power manager for user activity once, which makes the wake a full one (the press itself is not reported).
 int gWakeUserActive;
 void *volatile gSinkContext;
+// Dynamic volume key swap (iPadOS style: swap Vol+/Vol- at 180/270 deg display rotation).
+volatile int32_t gSwapVolumeKeys;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -135,11 +143,14 @@ void buttonsIrq(void *) {
 uint32_t pressed() {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
+    const bool swapVol = __atomic_load_n(&gSwapVolumeKeys, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t volUpBit = swapVol ? kReportVolumeDown : kReportVolumeUp;
+    const uint32_t volDownBit = swapVol ? kReportVolumeUp : kReportVolumeDown;
     if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
         if (pon & kPowerBit) mask |= kReportPower;
-        if (pon & kResinBit) mask |= kReportVolumeDown;
+        if (pon & kResinBit) mask |= volDownBit;
     }
-    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= volUpBit;
     return mask;
 }
 
@@ -198,7 +209,11 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool physicalPower = (mask & kReportPower) != 0;
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
-            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+            if (babylon_ulps_wake_active) babylon_ulps_wake_active();
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                babylon_root_report_user_input(root);
+                root->requestUserActive(root, "sheng power key");
+            }
         }
 #endif
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
@@ -210,6 +225,19 @@ void buttonsThread(void *, wait_result_t) {
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!swallow && physicalPower && !(last & kReportPower) &&
+            &native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) {
+            swallow = 1;
+            __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
+            mask &= ~kReportPower;
+            powerHoldUntil = 0;
+            if (babylon_ulps_wake_active) babylon_ulps_wake_active();
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                babylon_root_report_user_input(root);
+                root->requestUserActive(root, "sheng power key");
+            }
+        }
         const uint64_t nowAbs = mach_absolute_time();
         if (!swallow) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
@@ -273,6 +301,12 @@ extern "C" int sheng_buttons_sleep_check(void) {
         __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
     }
     return wake;
+}
+
+extern "C" void babylon_buttons_set_display_rotation(uint32_t rot, int dynamicVol) {
+    const uint32_t r = rot & 3u;
+    const int32_t swap = (dynamicVol != 0 && (r == 2u || r == 3u)) ? 1 : 0;
+    __atomic_store_n(&gSwapVolumeKeys, swap, __ATOMIC_RELEASE);
 }
 
 extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
