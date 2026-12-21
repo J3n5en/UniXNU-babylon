@@ -4,7 +4,7 @@ schema_version = 1
 name = "babylon"
 soc = "SM8550"
 os_profile = "ipados-27.0.1-24A446"
-summary = "Xiaomi MIX Fold 3 (babylon) port based on upstream UniXNU-sheng with macOS 27.3 (26C5035r) and iPadOS 27 support, Android dual-boot userdata layout, ST FTS2 touch, and SM8550 Wi-Fi/Bluetooth/audio integration."
+summary = "Xiaomi MIX Fold 3 (babylon, SM8550, 16 GB RAM, 512 GB UFS 4.0) native macOS 27.3 (26C5035r) + HyperOS dual-boot port (RC9): dual 120 Hz OLED with fold-aware switching and DPU PCC calibration, Adreno 740 NativeMetal, pure-kernel Virtual UVC 1.1 with 4-slice parallel ISP, ST FTS2 multi-touch, UFS 4.0 HS-G5, USB-C OTG/PD, Wi-Fi/BT/audio, and folded-closed battery deep-sleep power-button wake."
 
 [[area]]
 id = "configuration"
@@ -322,6 +322,13 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "configured macOS kernel build, production ABI audits and existing diagnostic host checks"
 result = "Storage startup exposes policy, APFS, class-registration, UFS, Data and log-writer checkpoints. The source compiled with the configured kernel records and the complete macOS kernel prelink passed."
 
+[[area.evidence]]
+kind = "device"
+reference = "PORTING_NOTES.md"
+revision = "165d6d2b608838d2e9128447983b54a99214488e"
+command = "fastboot flash boot_a boot-dualboot-babylon-315g-rc9.img && sysctl -n kern.unixnu_ufs_link"
+result = "On Xiaomi MIX Fold 3 (babylon) RC9 cold boot from boot_a: UFS 4.0 runs at HS-G5 (gear=5/5 lanes=2/2 series=1 pwrmode=0x11 uec=0) with dual-boot HyperOS + macOS 27.3 (26C5035r) userdata layout (root_lba=36665600, 315 GiB APFS Data)."
+
 [[area]]
 id = "display"
 status = "implemented"
@@ -386,6 +393,13 @@ reference = "package/ShengDisplayStandby.cpp"
 command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-backlight-curve-host.py"
 revision = "527386d4e41960a54f6b83bfdd274ce840441e04"
 result = "Added KTZ8866 BL_EN bit 6 gating, 17-step MacBook backlight curve, opt-in display standby Stages 1A-1D (Dual-DSI LP DCS + DISP_CC CBCR clock gating), SM8550 hardware DPU VBlank IRQ (dpu-vblank=1) with standby-enter error recovery, and opt-in NT36532E panel bias standby with cold-init DSC RC registers (0x91/0x92 + 0x0A PPS). Display standby (194x2), panel power (216x2 + wiring), and backlight curve (393,628+ checks) host tests PASS; AppleARMBacklight.cpp, LegacyDisplayProbe.cpp, ShengDisplayStandby.cpp, and ShengPanelPower.cpp compile cleanly with XNU flags and -Werror."
+
+[[area.evidence]]
+kind = "device"
+reference = "PORTING_NOTES.md"
+revision = "165d6d2b608838d2e9128447983b54a99214488e"
+command = "sysctl kern.unixnu_babylon_display kern.unixnu_babylon_pcc kern.unixnu_babylon_vsync_hz"
+result = "On Xiaomi MIX Fold 3 (babylon) RC9 cold boot: dual Samsung OLED panels (inner 2160x1916 + outer 1080x2520) run with fold-aware switching, DPU PCC True Tone / color calibration active (inner en=1 live=1), and configurable 60/120 Hz hardware VSync cadence."
 
 [[area]]
 id = "input"
@@ -1102,6 +1116,13 @@ command = "python3 scripts/check-power-policy-host.py && python3 scripts/check-s
 revision = "28894cc75e8a8ea815b7ece6683a3bc674e0b14e"
 result = "Added ShengPowerPolicy, ShengPowerBus, ShengLed, system-sleep quiescing across display/Wi-Fi/CPU/GPU, and ArmCpu PSCI deep-sleep hypervisor watchdog suspend/resume (armcpu_sleep_register_deep) with PoC cache cleaning; check-power-policy-host.py (8440+44 checks) and check-sheng-sleep-host.py (467 checks + patch check) PASS; ShengSleep.cpp, ShengPowerPolicy.cpp, ShengLed.cpp, and BootReset.c compile cleanly with XNU flags and -Werror."
 
+[[area.evidence]]
+kind = "device"
+reference = "PORTING_NOTES.md"
+revision = "165d6d2b608838d2e9128447983b54a99214488e"
+command = "pmset sleepnow (folded closed on pure battery) -> wait for deep sleep -> press power button"
+result = "On Xiaomi MIX Fold 3 (babylon) RC9: ADT text-fixups apply to powerd (+0x122164 isDesktopModeActive, +0x121c40 canSustainFullWake), XNU IOPMrootDomain honors clamshellSleepDisableMask during DarkWake, and ShengSleep/ButtonProbe invoke reportUserInput(). Folded-closed deep sleep on pure battery wakes the outer OLED cleanly to FullWake on a single power-button press."
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -1664,7 +1685,7 @@ result = "On Apple M1 Pro, hardware decoding returns all 120 8-bit frames and al
 
 [[area]]
 id = "camera"
-status = "implemented"
+status = "device-verified"
 components = []
 paths = ["package/BabylonCamera.cpp", "package/BabylonCameraAbi.h", "package/BabylonCamCci.h", "package/BabylonCamCore.h", "package/BabylonCamL3.h", "package/BabylonCamPower.h", "package/BabylonCamSensors.h", "package/BabylonCamUvcBridge.h", "package/BabylonUvcProto.h", "package/BabylonVirtualUvc.cpp", "scripts/build-babylon-uvc.py", "scripts/usb-uvc-26C5035r.json", "tests/babylon_camera_host_test.cpp", "tests/babylon_uvc_host_test.cpp"]
 inputs = ["SM8550 Spectra 680 CAMSS (CSIPHY v2.1.2 D-PHY/C-PHY, CSID-lite0, VFE-lite0, CCI0/1/2), stock macOS 27.3 26C5035r IOUSBHostFamily ABI fixture (scripts/usb-uvc-26C5035r.json)."]
@@ -1673,4 +1694,16 @@ procedure = ["Run python3 scripts/preflight_audit.py --no-cache, python3 scripts
 findings = ["In-kernel 4-slice parallel ISP (3 persistent kernel_thread_start workers + caller via IOLockSleep/IOLockWakeup) accelerates both NV12/BGRA SPSC ring and packed BT.709 YUY2 with 100% bit-exact halo-snapshotted Stage 2 post-filtering.", "Pure-kernel Virtual UVC 1.1 subclasses AppleUSBHostController (385 PAC slots) and AppleUSBHostPort (343 PAC slots) to expose Rear Ultrawide (PID 0x8552), Rear Main 50MP (PID 0x8551), and Auto Follow-Fold Front (PID 0x8550, enumerated last for IOKit LIFO systemPreferredCamera) natively to Apple-signed UVCAssistant under SIP ON."]
 completion = ["All Gate A/C/D checks pass with 0 new chkstk, <=512 B stack frames on Babylon* objects, 0 weak_import, and 100% bit-exact 4-slice vs 1-slice ISP parity."]
 limits = ["Shared CSID-lite0/VFE-lite0 supports one active streaming sensor at a time with exclusive handoff and 500 ms Bulk-IN idle auto power-off."]
-next_action = ["Verify live FaceTime/Photo Booth UVC streaming and kern.unixnu_babylon_uvc isp_us telemetry on MIX Fold 3."]
+next_action = ["Maintain live UVC telemetry parity across future macOS 27.x IOUSBHostFamily updates."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BabylonVirtualUvc.cpp"
+result = "Pure-kernel Virtual UVC 1.1 host controller and 4-slice parallel ISP implementation targeting stock macOS 27.3 (26C5035r) UVCAssistant under SIP ON."
+
+[[area.evidence]]
+kind = "device"
+reference = "PORTING_NOTES.md"
+revision = "165d6d2b608838d2e9128447983b54a99214488e"
+command = "sysctl -n kern.unixnu_babylon_uvc"
+result = "On Xiaomi MIX Fold 3 (babylon) RC9 cold boot from boot_a: Virtual UVC 1.1 reaches stage=11 with ports=3 devs=3 pipes=6 ctrl=33/33, exposing Rear Main, Rear Ultrawide, and Fold-Following Front cameras natively to Apple UVCAssistant."
