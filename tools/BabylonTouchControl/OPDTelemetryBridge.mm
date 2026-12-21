@@ -129,6 +129,23 @@ static BOOL isBabylonPhysicalOuterDisplay(CGDirectDisplayID d) {
     return (pw == 1080 && ph == 2520) || (w == 540 && h == 1260) || (w == 1080 && h == 2520);
 }
 
+static BOOL isBabylonSessionScreenLocked(void) {
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return NO;
+    BOOL locked = NO;
+    CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    if (val && CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        locked = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    } else if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int v = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &v)) {
+            locked = (v != 0);
+        }
+    }
+    CFRelease(dict);
+    return locked;
+}
+
 static BOOL isBabylonSessionOnConsole(void) {
     CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
     if (!dict) return NO;
@@ -235,6 +252,7 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
     int32_t _pendingDisplaySyncRetries;
     BOOL _displaySyncInFlight;
     double _lastDisplaySyncDoneTs;
+    double _innerMissingSinceTs;
     CGDirectDisplayID _knownInnerDisplayID;
 
     BabylonCamFoldTracker _camFoldTracker;
@@ -282,8 +300,10 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
 
         NSNotificationCenter *wc = [[NSWorkspace sharedWorkspace] notificationCenter];
         [wc addObserver:self selector:@selector(onSleepOrResign:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+        [wc addObserver:self selector:@selector(onSleepOrResign:) name:NSWorkspaceWillSleepNotification object:nil];
         [wc addObserver:self selector:@selector(onSleepOrResign:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
         [wc addObserver:self selector:@selector(onWakeOrActive:) name:NSWorkspaceScreensDidWakeNotification object:nil];
+        [wc addObserver:self selector:@selector(onWakeOrActive:) name:NSWorkspaceDidWakeNotification object:nil];
         [wc addObserver:self selector:@selector(onWakeOrActive:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(onScreenParametersDidChange:)
@@ -314,6 +334,7 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
 - (void)onSleepOrResign:(NSNotification *)note {
     (void)note;
     _pausedForSleep = YES;
+    _innerMissingSinceTs = 0.0;
     [_timer invalidate];
     _timer = nil;
     [_displayModeTimer invalidate];
@@ -323,17 +344,18 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
 - (void)onWakeOrActive:(NSNotification *)note {
     (void)note;
     _pausedForSleep = NO;
+    _innerMissingSinceTs = 0.0;
     if (_requestedInterval > 0) {
         [self armTimer];
     }
     [self armDisplayModeTimer];
-    [self syncWindowServerForKernelDisplayMode];
     [self syncCameraFrontForCurrentFoldState:NO];
 }
 
 - (void)onScreenParametersDidChange:(NSNotification *)note {
     (void)note;
-    if (_displaySyncInFlight) return;
+    if (_pausedForSleep || _displaySyncInFlight) return;
+    if (!isBabylonSessionOnConsole() || isBabylonSessionScreenLocked()) return;
     if ((CACurrentMediaTime() - _lastDisplaySyncDoneTs) < 0.15) return;
     [self syncWindowServerForKernelDisplayMode];
 }
@@ -373,12 +395,21 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
     if (_pendingDisplaySyncRetries > 0) {
         _pendingDisplaySyncRetries--;
         [self syncWindowServerForKernelDisplayMode];
+    } else if (_innerMissingSinceTs > 0.0) {
+        [self syncWindowServerForKernelDisplayMode];
     }
 }
 
 - (void)syncWindowServerForKernelDisplayMode {
-    if (_displaySyncInFlight) return;
-    if (!isBabylonSessionOnConsole()) return;
+    if (_pausedForSleep || _displaySyncInFlight) return;
+    if (!isBabylonSessionOnConsole() || isBabylonSessionScreenLocked()) {
+        _innerMissingSinceTs = 0.0;
+        return;
+    }
+    if (CGDisplayIsAsleep(CGMainDisplayID()) != 0) {
+        _innerMissingSinceTs = 0.0;
+        return;
+    }
     int32_t mode = readSysctlInt("kern.unixnu_babylon_display", 0);
     int32_t clamshell = readSysctlInt("kern.unixnu_babylon_clamshell", 0);
     _lastObservedDisplayMode = mode;
@@ -387,16 +418,28 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
     findBabylonDisplays(&inner, &outer);
     if (inner != kCGNullDirectDisplay) {
         _knownInnerDisplayID = inner;
+        _innerMissingSinceTs = 0.0;
     }
 
     if (mode == 0) {
         if (inner == kCGNullDirectDisplay) {
             // Self-heal guard: if inner display was left session-disabled (missing from online list,
             // e.g. WindowServer fell back to virtual 1920x1080), re-enable _knownInnerDisplayID via solo 1-op.
-            // Under clamshell!=0 while physical outer is still unplugging during 1->0, let kernel finish first.
+            // Never fire during Fast User Switching (transient VirtualDisplay 7/8) or unfold unplug window:
+            // require inner==0 to persist continuously for >= 1.5s while unlocked, awake, and on console.
             if (clamshell != 0 && isBabylonPhysicalOuterDisplay(outer) && _pendingDisplaySyncRetries > 1) {
+                _innerMissingSinceTs = 0.0;
                 return;
             }
+            const double now = CACurrentMediaTime();
+            if (_innerMissingSinceTs == 0.0) {
+                _innerMissingSinceTs = now;
+                return;
+            }
+            if ((now - _innerMissingSinceTs) < 1.5) {
+                return;
+            }
+            _innerMissingSinceTs = 0.0;
             CGDirectDisplayID targetInner = (_knownInnerDisplayID != kCGNullDirectDisplay)
                                             ? _knownInnerDisplayID : (CGDirectDisplayID)1;
             _displaySyncInFlight = YES;

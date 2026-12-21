@@ -614,6 +614,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionActiveObserver: NSObjectProtocol?
     private var screensDidSleepObserver: NSObjectProtocol?
     private var screensDidWakeObserver: NSObjectProtocol?
+    private var willSleepObserver: NSObjectProtocol?
+    private var didWakeObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
 
     private static var isLoginWindowSession: Bool {
@@ -814,14 +816,31 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { _ in
-            OPDUnlockDaemonClient.noteScreensDidSleep()
+            OPDUnlockDaemonClient.noteScreensDidSleep(source: "screens_did_sleep")
+        }
+        willSleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.noteScreensDidSleep(source: "will_sleep")
         }
         screensDidWakeObserver = wsCenter.addObserver(
             forName: NSWorkspace.screensDidWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            OPDUnlockDaemonClient.noteScreensDidWake { [weak self] in
+            OPDUnlockDaemonClient.noteScreensDidWake(source: "screens_did_wake") { [weak self] in
+                self?.panelController?.hide()
+                self?.kbdController?.hide(animated: false, manual: false)
+            }
+        }
+        didWakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            OPDUnlockDaemonClient.noteScreensDidWake(source: "did_wake") { [weak self] in
                 self?.panelController?.hide()
                 self?.kbdController?.hide(animated: false, manual: false)
             }
@@ -887,9 +906,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             wsCenter.removeObserver(obs)
             screensDidSleepObserver = nil
         }
+        if let obs = willSleepObserver {
+            wsCenter.removeObserver(obs)
+            willSleepObserver = nil
+        }
         if let obs = screensDidWakeObserver {
             wsCenter.removeObserver(obs)
             screensDidWakeObserver = nil
+        }
+        if let obs = didWakeObserver {
+            wsCenter.removeObserver(obs)
+            didWakeObserver = nil
         }
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)

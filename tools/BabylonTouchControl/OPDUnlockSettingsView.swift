@@ -87,17 +87,28 @@ final class OPDUnlockDaemonClient {
     /// re-entered while a prior Fast User Switching transition is still in flight.
     /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
     private static var switchedForCurrentLock: Bool = false
-    /// Tracked via `NSWorkspace.screensDidSleepNotification` / `screensDidWakeNotification`.
+    /// Tracked via `NSWorkspace.screensDidSleepNotification` / `screensDidWakeNotification`
+    /// and `willSleepNotification` / `didWakeNotification`.
     private static var displayAsleep: Bool = false
     /// Deferred when a lock event arrives while the display is asleep (or settling after wake);
-    /// fired 350 ms after `screensDidWakeNotification` so WindowServer finishes retiring
-    /// session 257's sleep veil (layer 2147483646) before switching to loginwindow.
+    /// fired only after WindowServer retires session 257's fullscreen sleep veil
+    /// (`layer >= 2147483645`, `>= 300x300`) plus a 200 ms settle margin (5 s safety cap).
     private static var pendingSwitchOnWake: Bool = false
     /// Monotonic token incremented on sleep / wake / unlock to cancel stale wake timers.
     private static var wakeGeneration: UInt64 = 0
-    /// Deadline (`CACurrentMediaTime() + 0.35`) after `screensDidWakeNotification` during which
-    /// automatic lock redirects wait for the 350 ms settle window instead of racing WindowServer.
+    /// Minimum earliest fire time (`CACurrentMediaTime() + 0.35`) after wake during which
+    /// automatic lock redirects wait for the active veil-clear poller instead of racing WindowServer.
     private static var wakeSettleDeadline: CFTimeInterval = 0
+    /// Timestamp when the current wake cycle began (`CACurrentMediaTime()`).
+    private static var wakeStartTime: CFTimeInterval = 0
+    /// Timestamp when the sleep veil was first observed absent during the current wake cycle.
+    private static var veilClearSince: CFTimeInterval = 0
+    /// Whether the active veil-clear poller loop is currently scheduled for `wakeGeneration`.
+    private static var wakePollScheduled: Bool = false
+    /// Avoid spamming logs while polling an active sleep veil during a single wake cycle.
+    private static var loggedVeilWaitForGen: UInt64 = 0
+    /// Optional UI cleanup closure invoked right before switching to loginwindow after wake.
+    private static var pendingBeforeSwitch: (@MainActor () -> Void)?
 
     typealias SACVoidFn = @convention(c) () -> Void
     private static let loginFrameworkHandle: UnsafeMutableRawPointer? =
@@ -148,43 +159,108 @@ final class OPDUnlockDaemonClient {
         return asleepFlag || (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
     }
 
-    static func noteScreensDidSleep() {
+    /// Returns true if `WindowServer` currently has a fullscreen sleep veil on screen
+    /// (typically `layer = 2147483646`). Deliberately requires `layer >= 2147483645` and
+    /// `width >= 300 && height >= 300` so the cursor window (`layer = 2147483630`, `28x40`)
+    /// can never cause a false positive.
+    static func hasActiveWindowServerSleepVeil() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            guard let owner = info[kCGWindowOwnerName as String] as? String,
+                  owner == "WindowServer" else { continue }
+            guard let layer = info[kCGWindowLayer as String] as? Int,
+                  layer >= 2_147_483_645 else { continue }
+            if let bounds = info[kCGWindowBounds as String] as? [String: Any] {
+                let w = (bounds["Width"] as? Double) ?? Double((bounds["Width"] as? Int) ?? 0)
+                let h = (bounds["Height"] as? Double) ?? Double((bounds["Height"] as? Int) ?? 0)
+                if w >= 300.0 && h >= 300.0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func noteScreensDidSleep(source: String = "screens_did_sleep") {
         cacheLock.lock()
         displayAsleep = true
         wakeSettleDeadline = 0
+        wakeStartTime = 0
+        veilClearSince = 0
+        wakePollScheduled = false
         wakeGeneration &+= 1
         cacheLock.unlock()
+        print(String(format: "[%.3f] [kbd-lock] noteSleep src=%@", CACurrentMediaTime(), source))
+        fflush(stdout)
     }
 
-    static func noteScreensDidWake(beforeSwitch: (@MainActor () -> Void)? = nil) {
+    static func noteScreensDidWake(source: String = "screens_did_wake", beforeSwitch: (@MainActor () -> Void)? = nil) {
         let lockedOnConsole = isSessionOnConsole() && isSessionScreenLocked()
         let now = CACurrentMediaTime()
         cacheLock.lock()
+        let wasAsleep = displayAsleep
+        // If `didWakeNotification` and `screensDidWakeNotification` arrive back-to-back within
+        // the same wake cycle while a poller is already active, keep the existing generation & start
+        // time instead of resetting the safety cap.
+        let alreadySettling = !wasAsleep && wakePollScheduled && (now - wakeStartTime) < 5.0
         displayAsleep = false
+        if let cb = beforeSwitch {
+            pendingBeforeSwitch = cb
+        }
+        if alreadySettling {
+            if lockedOnConsole {
+                pendingSwitchOnWake = true
+            }
+            cacheLock.unlock()
+            return
+        }
         wakeGeneration &+= 1
         let gen = wakeGeneration
         let hadPending = pendingSwitchOnWake
         let shouldSchedule = hadPending || lockedOnConsole
         if shouldSchedule {
             pendingSwitchOnWake = true
+            wakePollScheduled = true
+        } else {
+            wakePollScheduled = false
         }
+        wakeStartTime = now
         wakeSettleDeadline = now + 0.35
+        veilClearSince = 0
         cacheLock.unlock()
 
+        print(String(format: "[%.3f] [kbd-lock] noteWake src=%@ hadPending=%d locked=%d gen=%llu",
+                     now, source, hadPending ? 1 : 0, lockedOnConsole ? 1 : 0, gen))
+        fflush(stdout)
+
         guard shouldSchedule else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
-            performDeferredWakeSwitch(expectedGen: gen, beforeSwitch: beforeSwitch)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+            performDeferredWakeSwitch(expectedGen: gen)
         }
     }
 
+    private static let kWakeVeilPollIntervalMs = 50
+    private static let kWakeVeilSettleMarginSec: CFTimeInterval = 0.20
+    private static let kWakeVeilMaxWaitSec: CFTimeInterval = 5.0
+
     @MainActor
-    private static func performDeferredWakeSwitch(expectedGen: UInt64, beforeSwitch: (@MainActor () -> Void)?) {
+    private static func performDeferredWakeSwitch(expectedGen: UInt64) {
+        let now = CACurrentMediaTime()
         cacheLock.lock()
         let genMatch = (wakeGeneration == expectedGen)
         let asleepFlag = displayAsleep
+        let startTs = wakeStartTime > 0 ? wakeStartTime : now
+        let minDeadline = wakeSettleDeadline
         cacheLock.unlock()
         guard genMatch else { return }
-        if asleepFlag || (CGDisplayIsAsleep(CGMainDisplayID()) != 0) {
+        if asleepFlag {
+            cacheLock.lock()
+            if wakeGeneration == expectedGen {
+                wakePollScheduled = false
+            }
+            cacheLock.unlock()
             return
         }
         guard isSessionOnConsole() && isSessionScreenLocked() else {
@@ -192,10 +268,84 @@ final class OPDUnlockDaemonClient {
             if wakeGeneration == expectedGen {
                 pendingSwitchOnWake = false
                 wakeSettleDeadline = 0
+                veilClearSince = 0
+                wakePollScheduled = false
+                pendingBeforeSwitch = nil
             }
             cacheLock.unlock()
             return
         }
+
+        let elapsed = now - startTs
+        let cgAsleep = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
+        let veilActive = cgAsleep || hasActiveWindowServerSleepVeil()
+        if veilActive && elapsed < kWakeVeilMaxWaitSec {
+            var shouldLog = false
+            cacheLock.lock()
+            if wakeGeneration == expectedGen {
+                veilClearSince = 0
+                if loggedVeilWaitForGen != expectedGen {
+                    loggedVeilWaitForGen = expectedGen
+                    shouldLog = true
+                }
+            }
+            cacheLock.unlock()
+            if shouldLog {
+                print(String(format: "[%.3f] [kbd-lock] waiting for display/veil clear gen=%llu cgAsleep=%d",
+                             now, expectedGen, cgAsleep ? 1 : 0))
+                fflush(stdout)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(kWakeVeilPollIntervalMs)) {
+                performDeferredWakeSwitch(expectedGen: expectedGen)
+            }
+            return
+        }
+        if cgAsleep {
+            cacheLock.lock()
+            if wakeGeneration == expectedGen {
+                wakePollScheduled = false
+            }
+            cacheLock.unlock()
+            return
+        }
+
+        var clearSince: CFTimeInterval = 0
+        cacheLock.lock()
+        guard wakeGeneration == expectedGen else {
+            cacheLock.unlock()
+            return
+        }
+        if veilActive {
+            // Hit 5s safety cap while veil still reported: proceed once so user is never stranded.
+            clearSince = now - kWakeVeilSettleMarginSec
+        } else {
+            if veilClearSince == 0 {
+                veilClearSince = now
+            }
+            clearSince = veilClearSince
+        }
+        cacheLock.unlock()
+
+        let settleRemaining = max(minDeadline - now, (clearSince + kWakeVeilSettleMarginSec) - now)
+        if !veilActive && settleRemaining > 0.005 {
+            let delayMs = max(kWakeVeilPollIntervalMs, Int((settleRemaining * 1000.0).rounded(.up)))
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
+                performDeferredWakeSwitch(expectedGen: expectedGen)
+            }
+            return
+        }
+
+        // Final re-verification right before switching sessions.
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 || !isSessionOnConsole() || !isSessionScreenLocked() {
+            cacheLock.lock()
+            if wakeGeneration == expectedGen {
+                wakePollScheduled = false
+            }
+            cacheLock.unlock()
+            return
+        }
+
+        var beforeSwitch: (@MainActor () -> Void)?
         cacheLock.lock()
         guard wakeGeneration == expectedGen else {
             cacheLock.unlock()
@@ -203,8 +353,15 @@ final class OPDUnlockDaemonClient {
         }
         pendingSwitchOnWake = false
         wakeSettleDeadline = 0
+        veilClearSince = 0
+        wakePollScheduled = false
+        beforeSwitch = pendingBeforeSwitch
+        pendingBeforeSwitch = nil
         cacheLock.unlock()
 
+        print(String(format: "[%.3f] [kbd-lock] wake veil clear (elapsed_ms=%.0f veil=%d) -> switching",
+                     now, elapsed * 1000.0, veilActive ? 1 : 0))
+        fflush(stdout)
         beforeSwitch?()
         switchToLoginWindowIfAuthDBEnabled(source: "wake_deferred")
     }
@@ -216,6 +373,10 @@ final class OPDUnlockDaemonClient {
         switchedForCurrentLock = false
         pendingSwitchOnWake = false
         wakeSettleDeadline = 0
+        wakeStartTime = 0
+        veilClearSince = 0
+        wakePollScheduled = false
+        pendingBeforeSwitch = nil
         wakeGeneration &+= 1
         cacheLock.unlock()
         if was || wasPending {
@@ -306,25 +467,34 @@ final class OPDUnlockDaemonClient {
         }
         if source != "wake_deferred" && source != "ctrl_cmd_q" {
             let now = CACurrentMediaTime()
+            let veilActive = hasActiveWindowServerSleepVeil()
             cacheLock.lock()
             let remaining = wakeSettleDeadline - now
-            let alreadyPending = pendingSwitchOnWake
+            let shouldDefer = (remaining > 0) || veilActive
+            let alreadyPolling = wakePollScheduled
             var scheduleGen: UInt64 = 0
-            if remaining > 0 {
+            if shouldDefer {
                 pendingSwitchOnWake = true
-                if !alreadyPending {
+                if wakeStartTime == 0 {
+                    wakeStartTime = now
+                }
+                if veilActive {
+                    veilClearSince = 0
+                }
+                if !alreadyPolling {
+                    wakePollScheduled = true
                     scheduleGen = wakeGeneration
                 }
             }
             cacheLock.unlock()
-            if remaining > 0 {
-                print(String(format: "[%.3f] [kbd-lock] deferred switchToLoginWindow until display wake src=%@ settle_ms=%.0f",
-                             now, source, remaining * 1000.0))
+            if shouldDefer {
+                print(String(format: "[%.3f] [kbd-lock] deferred switchToLoginWindow until veil clear src=%@ settle_ms=%.0f veil=%d",
+                             now, source, max(0.0, remaining) * 1000.0, veilActive ? 1 : 0))
                 fflush(stdout)
-                if !alreadyPending {
-                    let delayMs = max(1, Int((remaining * 1000.0).rounded(.up)))
+                if !alreadyPolling {
+                    let delayMs = veilActive ? kWakeVeilPollIntervalMs : max(kWakeVeilPollIntervalMs, Int((remaining * 1000.0).rounded(.up)))
                     DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs)) {
-                        performDeferredWakeSwitch(expectedGen: scheduleGen, beforeSwitch: nil)
+                        performDeferredWakeSwitch(expectedGen: scheduleGen)
                     }
                 }
                 return
