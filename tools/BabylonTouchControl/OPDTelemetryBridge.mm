@@ -1546,6 +1546,142 @@ static io_connect_t openBabylonCameraClient(void) {
     return runCommandSync(@[@"/usr/bin/sudo", @"-n", @"/usr/sbin/sysctl", @"-w", arg]);
 }
 
+static NSString *extractKvToken(const char *raw, const char *key) {
+    if (!raw || !key) return @"";
+    const size_t klen = strlen(key);
+    const char *p = raw;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == raw || p[-1] == ' ' || p[-1] == '(' || p[-1] == ',') && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            const char *e = v;
+            while (*e && *e != ' ' && *e != '\n' && *e != '\r') e++;
+            return [[NSString alloc] initWithBytes:v length:(NSUInteger)(e - v) encoding:NSUTF8StringEncoding] ?: @"";
+        }
+        p += klen;
+    }
+    return @"";
+}
+
+static BOOL checkEn1HasIpv4(NSString * _Nullable *outIfName) {
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || !ifap) return NO;
+    BOOL found = NO;
+    for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        if (strcmp(ifa->ifa_name, "en1") != 0) continue;
+        if (ifa->ifa_addr->sa_family == AF_INET && (ifa->ifa_flags & IFF_UP)) {
+            found = YES;
+            if (outIfName) *outIfName = @"en1";
+            break;
+        }
+    }
+    freeifaddrs(ifap);
+    return found;
+}
+
+- (NSDictionary<NSString *, id> *)readCellularStatus {
+    NSString *raw = readSysctlString("kern.unixnu_babylon_modem");
+    BOOL available = (raw != nil && raw.length > 0);
+    int stage = 0;
+    int dms = -1;
+    int nasState = -1, rat = 0, mcc = 0, mnc = 0, rsrp = -999;
+    int uimCards = -1, slot0 = -1, app0 = -1, slot1 = -1, app1 = -1;
+    int nicCreated = 0, nicUp = 0;
+    unsigned int txPkts = 0, rxPkts = 0;
+    int mtu = 0;
+    NSString *imei = @"", *ip = @"", *gw = @"", *mask = @"", *dns = @"", *note = @"";
+
+    if (available) {
+        const char *cs = raw.UTF8String;
+        const char *p = NULL;
+        if ((p = strstr(cs, "st="))) stage = atoi(p + 3);
+        if ((p = strstr(cs, "dms="))) dms = atoi(p + 4);
+        if ((p = strstr(cs, "uim="))) {
+            sscanf(p + 4, "%d(%d/%d,%d/%d)", &uimCards, &slot0, &app0, &slot1, &app1);
+        }
+        if ((p = strstr(cs, "nas="))) {
+            sscanf(p + 4, "%d(rat=%d,%d-%d,rsrp=%d", &nasState, &rat, &mcc, &mnc, &rsrp);
+        }
+        if ((p = strstr(cs, "nic="))) {
+            sscanf(p + 4, "%d/%d", &nicCreated, &nicUp);
+        }
+        if ((p = strstr(cs, "tx="))) {
+            unsigned int d1 = 0, d2 = 0;
+            sscanf(p + 3, "%u/%u/%u", &txPkts, &d1, &d2);
+        }
+        if ((p = strstr(cs, "rx="))) {
+            unsigned int d1 = 0, d2 = 0;
+            sscanf(p + 3, "%u/%u/%u", &rxPkts, &d1, &d2);
+        }
+        if ((p = strstr(cs, "mtu="))) mtu = atoi(p + 4);
+        imei = extractKvToken(cs, "imei");
+        ip   = extractKvToken(cs, "ip");
+        gw   = extractKvToken(cs, "gw");
+        mask = extractKvToken(cs, "mask");
+        dns  = extractKvToken(cs, "dns");
+        note = extractKvToken(cs, "note");
+        if ([imei isEqualToString:@"-"]) imei = @"";
+        if ([ip isEqualToString:@"-"]) ip = @"";
+        if ([gw isEqualToString:@"-"]) gw = @"";
+        if ([mask isEqualToString:@"-"]) mask = @"";
+        if ([dns isEqualToString:@"-"]) dns = @"";
+    }
+
+    NSString *ifName = @"en1";
+    BOOL en1Up = checkEn1HasIpv4(&ifName);
+    BOOL simReady = (app0 == 7 || app1 == 7);
+    BOOL helperPresent = [[NSFileManager defaultManager] isExecutableFileAtPath:@"/usr/local/bin/babylon-5g"];
+    BOOL defRoute = en1Up && [[NSFileManager defaultManager] fileExistsAtPath:@"/tmp/babylon-5g-default-active"];
+
+    return @{
+        @"available": @(available),
+        @"helperPresent": @(helperPresent),
+        @"stage": @(stage),
+        @"dms": @(dms),
+        @"nasState": @(nasState),
+        @"rat": @(rat),
+        @"mcc": @(mcc),
+        @"mnc": @(mnc),
+        @"rsrp": @(rsrp),
+        @"simReady": @(simReady),
+        @"imei": imei,
+        @"nicUp": @(nicUp != 0),
+        @"en1Up": @(en1Up),
+        @"defaultRoute": @(defRoute),
+        @"ip": ip,
+        @"gw": gw,
+        @"mask": mask,
+        @"dns": dns,
+        @"mtu": @(mtu),
+        @"txPkts": @(txPkts),
+        @"rxPkts": @(rxPkts),
+        @"note": note,
+        @"raw": raw ?: @"",
+    };
+}
+
+- (BOOL)runCellularAction:(NSString *)action {
+    NSArray<NSString *> *args = nil;
+    if ([action isEqualToString:@"up"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"up"];
+    } else if ([action isEqualToString:@"up-default"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"up", @"--default-route"];
+    } else if ([action isEqualToString:@"down"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"down"];
+    } else if ([action isEqualToString:@"stop"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"stop"];
+    } else if ([action isEqualToString:@"query"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"query"];
+    } else if ([action isEqualToString:@"route-5g"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"route-5g"];
+    } else if ([action isEqualToString:@"route-wifi"]) {
+        args = @[@"/usr/bin/sudo", @"-n", @"/usr/local/bin/babylon-5g", @"route-wifi"];
+    } else {
+        return NO;
+    }
+    return runCommandSync(args);
+}
+
 - (BOOL)readRebootTargetSupported {
     size_t sz = 0;
     return sysctlbyname("kern.unixnu_babylon_reboot", NULL, &sz, NULL, 0) == 0;

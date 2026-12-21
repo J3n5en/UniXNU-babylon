@@ -635,7 +635,7 @@ dpu9_extra = ('-Oz', '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT 
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ('-Oz',)), ('BabylonSensors', ('-Oz',)), ('AudioProbe', audio_extra),
+                    ('AdspProbe', ('-Oz',)), ('BabylonSensors', ('-Oz',)), ('BabylonModem', ('-Oz',)), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
                     ('ShengDpu9Backend', dpu9_extra),
                     ('BatteryProbe', ()), ('KeyboardProbe', ('-Oz',)),
@@ -1086,7 +1086,7 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h',
             'BabylonCamera.cpp', 'BabylonCameraAbi.h', 'BabylonCamCci.h', 'BabylonCamCore.h', 'BabylonCamL3.h', 'BabylonCamPower.h', 'BabylonCamSensors.h',
-            'BabylonCamUvcBridge.h', 'BabylonColorAls.h')]
+            'BabylonCamUvcBridge.h', 'BabylonColorAls.h', 'BabylonModem.cpp', 'BabylonModemProto.h', 'BabylonCellEth.h')]
 if HAS_BABYLON_UVC:
     sources += [DEVICE / 'package/BabylonUvcProto.h', DEVICE / 'package/BabylonVirtualUvc.cpp',
                 DEVICE / 'scripts/build-babylon-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']

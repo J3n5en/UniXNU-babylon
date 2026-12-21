@@ -850,6 +850,30 @@ static const char d_babylon_reboot[] BDE_DC = "One-shot reboot target via PMK855
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_reboot, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_reboot, "A",
             d_babylon_reboot);
 
+extern size_t babylon_modem_format_status(char *out, size_t cap);
+extern int babylon_modem_control(const char *cmd);
+static int unixnu_babylon_modem SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->oldptr || !req->newptr) {
+    char *out = (char *)IOMallocData(1024);
+    if (!out) return ENOMEM;
+    out[0] = 0;
+    babylon_modem_format_status(out, 1024);
+    const int rerr = SYSCTL_OUT(req, out, strlen(out) + 1);
+    IOFreeData(out, 1024);
+    if (rerr || !req->newptr) return rerr;
+  }
+  char cmd[64];
+  if (req->newlen == 0 || req->newlen >= sizeof cmd) return EINVAL;
+  const int werr = SYSCTL_IN(req, cmd, req->newlen);
+  if (werr) return werr;
+  cmd[req->newlen] = 0;
+  return babylon_modem_control(cmd);
+}
+static const char d_babylon_modem[] BDE_DC = "SM8550 X70 MPSS cellular bring-up status/control (probe/ipaprobe/ipafw/boot/ipaqmi/online/query)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_modem, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_modem, "A",
+            d_babylon_modem);
+
 extern size_t babylon_boot_guard_format_status(char *out, size_t cap);
 static int unixnu_babylon_bootguard SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

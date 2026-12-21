@@ -126,6 +126,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSDictionary<NSString *, id> *)readUsbOtgStatus;
 - (BOOL)setUsbOtgMode:(int32_t)mode;
 
+// 5G Cellular (Snapdragon X70 MPSS -> en1 via kern.unixnu_babylon_modem & /usr/local/bin/babylon-5g)
+- (NSDictionary<NSString *, id> *)readCellularStatus;
+- (BOOL)runCellularAction:(NSString *)action;
+
 // RC6 One-Click Reboot target (kern.unixnu_babylon_reboot: "hyperos" / "macos" / "fastboot")
 - (BOOL)readRebootTargetSupported;
 - (BOOL)triggerRebootTarget:(NSString *)target errorMessage:(NSString *_Nullable *_Nullable)outError;

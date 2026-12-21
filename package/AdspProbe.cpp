@@ -57,7 +57,8 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvExt = 32;
+constexpr uint32_t kIpccClientMpss = 2;
 constexpr unsigned kClients = 6, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -94,6 +95,18 @@ bool gGlinkStarted;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
+typedef void (*MpssIpccCb)(uint32_t signal);
+MpssIpccCb gMpssIpccCb;
+IOLock *gExtLock;
+struct ExtReq {
+    volatile uint32_t kind;  // 0=none, 1=qmp, 2=rpmh
+    volatile uint32_t done;
+    int result;
+    char qmp_msg[128];
+    uint32_t addrs[6];
+    uint32_t vals[6];
+    unsigned count;
+} gExtReq;
 
 // ---- clients ----
 struct Message {uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
@@ -130,6 +143,11 @@ void ipccIrq(void *) {
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
+        else if (id == qcom_ipcc_id(kIpccClientMpss, QCOM_IPCC_SIGNAL_SMP2P) ||
+                 id == qcom_ipcc_id(kIpccClientMpss, QCOM_IPCC_SIGNAL_GLINK_QMP)) {
+            MpssIpccCb cb = __atomic_load_n(&gMpssIpccCb, __ATOMIC_ACQUIRE);
+            if (cb) cb(id & 0xffffu);
+        }
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -661,7 +679,47 @@ void adspThread(void *, wait_result_t) {
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const uint32_t ev = waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0);
+        service(ev);
+        const uint32_t kind = __atomic_load_n(&gExtReq.kind, __ATOMIC_ACQUIRE);
+        if (kind == 1u) {
+            int r = -5;
+            if (gQmp.state == QcomQmpOpen) {
+                qcom_qmp_send(&gQmp, gExtReq.qmp_msg);
+                r = waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;}) ? 0 : -60;
+                if (r) qcom_qmp_abandon(&gQmp);
+            }
+            gExtReq.result = r;
+            __atomic_store_n(&gExtReq.kind, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gExtReq.done, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gExtReq.done);
+        } else if (kind == 2u) {
+            int r = -22;
+            if (gExtReq.count > 0 && gExtReq.count <= 6 && gRsc.va) {
+                if (gTcs < 0) {
+                    gTcs = 1;
+                    gRscIrqBits = 1u << gTcs;
+                    wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);
+                }
+                QcomRpmhWrite writes[32];
+                const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, gExtReq.addrs, gExtReq.vals, gExtReq.count, writes, 32);
+                if (n) {
+                    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+                    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+                    uint64_t dl;
+                    clock_interval_to_deadline(150, kMillisecondScale, &dl);
+                    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < dl)
+                        service(waitEvents(20));
+                    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 32);
+                    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+                    r = 0;
+                }
+            }
+            gExtReq.result = r;
+            __atomic_store_n(&gExtReq.kind, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gExtReq.done, 1u, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gExtReq.done);
+        }
     }
 }
 }  // namespace
@@ -712,6 +770,7 @@ extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
+    gExtLock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.
@@ -722,6 +781,58 @@ extern "C" void sheng_adsp_probe(void) {
         if (babylon_camera_start) babylon_camera_start();
     }
     thread_t thread = nullptr;
-    if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
+    if (!gClientLock || !gExtLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
+}
+
+extern "C" bool sheng_adsp_is_ready(void) {
+    return native_adsp_stats[0] >= StReady && gIrq && gIpcc.va != nullptr;
+}
+
+extern "C" void sheng_adsp_ipcc_register_mpss(void (*cb)(uint32_t signal)) {
+    __atomic_store_n(&gMpssIpccCb, cb, __ATOMIC_RELEASE);
+    if (cb && gIpcc.va) {
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kIpccClientMpss, QCOM_IPCC_SIGNAL_SMP2P));
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(kIpccClientMpss, QCOM_IPCC_SIGNAL_GLINK_QMP));
+    }
+}
+
+extern "C" void sheng_adsp_ipcc_ring(uint32_t client, uint32_t signal) {
+    if (gIpcc.va) ring(client, signal);
+}
+
+static int adspExtSubmit(uint32_t kind, uint32_t timeout_ms) {
+    __atomic_store_n(&gExtReq.done, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gExtReq.kind, kind, __ATOMIC_RELEASE);
+    wake(kEvExt);
+    uint64_t dl;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &dl);
+    while (!__atomic_load_n(&gExtReq.done, __ATOMIC_ACQUIRE) && mach_absolute_time() < dl) {
+        assert_wait_timeout((event_t)&gExtReq.done, THREAD_UNINT, 20, kMillisecondScale);
+        if (__atomic_load_n(&gExtReq.done, __ATOMIC_ACQUIRE)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    return __atomic_load_n(&gExtReq.done, __ATOMIC_ACQUIRE) ? gExtReq.result : -60;
+}
+
+extern "C" int sheng_adsp_qmp_send(const char *msg) {
+    if (!gExtLock || !msg || !sheng_adsp_is_ready()) return -19;
+    IOLockLock(gExtLock);
+    strlcpy(gExtReq.qmp_msg, msg, sizeof gExtReq.qmp_msg);
+    const int rc = adspExtSubmit(1u, 1500u);
+    IOLockUnlock(gExtLock);
+    return rc;
+}
+
+extern "C" int sheng_adsp_rpmh_vote(const uint32_t *addrs, const uint32_t *vals, unsigned count) {
+    if (!gExtLock || !addrs || !vals || !count || count > 6 || !sheng_adsp_is_ready()) return -19;
+    IOLockLock(gExtLock);
+    for (unsigned i = 0; i < count; ++i) {gExtReq.addrs[i] = addrs[i]; gExtReq.vals[i] = vals[i];}
+    gExtReq.count = count;
+    const int rc = adspExtSubmit(2u, 500u);
+    IOLockUnlock(gExtLock);
+    return rc;
 }

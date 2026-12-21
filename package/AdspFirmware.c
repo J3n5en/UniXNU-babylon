@@ -208,3 +208,45 @@ void sheng_fw_close(void *handle)
     if (fw->vnode) vnode_close(fw->vnode, FREAD, vfs_context_kernel());
     IOFreeType(fw, struct sheng_fw);
 }
+
+/* Read-only raw file access inside modem_a/modem_b FAT volume (for TFTP carrier configs / modemr.jsn). */
+int sheng_fw_modem_fat_open(const char *relpath, void **handle, uint64_t *size)
+{
+    if (!relpath || !handle || !size) return EINVAL;
+    IOLock *lock = getModemLock();
+    IOLockLock(lock);
+    int rc = mountPartition();
+    FatFile *f = rc ? NULL : IOMallocType(FatFile);
+    if (!rc && !f) rc = ENOMEM;
+    if (!rc) {
+        const int frc = fat_open(gVolume, relpath, f);
+        if (frc == FatNotFound) rc = ENOENT;
+        else if (frc) rc = EIO;
+    }
+    IOLockUnlock(lock);
+    if (rc) {
+        if (f) IOFreeType(f, FatFile);
+        return rc;
+    }
+    *handle = f;
+    *size = f->size;
+    return 0;
+}
+
+int sheng_fw_modem_fat_read(void *handle, uint64_t offset, void *to, size_t length)
+{
+    if (!handle || !to) return EINVAL;
+    FatFile *f = (FatFile *)handle;
+    IOLock *lock = getModemLock();
+    IOLockLock(lock);
+    const int rc = gVolume ? (fat_read(gVolume, f, offset, to, length) ? EIO : 0) : ENXIO;
+    IOLockUnlock(lock);
+    return rc;
+}
+
+void sheng_fw_modem_fat_close(void *handle)
+{
+    if (!handle) return;
+    FatFile *f = (FatFile *)handle;
+    IOFreeType(f, FatFile);
+}

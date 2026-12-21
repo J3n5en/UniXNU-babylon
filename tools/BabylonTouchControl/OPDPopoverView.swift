@@ -126,6 +126,109 @@ final class OPDTelemetryStore: ObservableObject {
     // RC6 One-Click Reboot to HyperOS sysctl availability
     @Published var rebootTargetSupported: Bool = false
 
+    // 5G Cellular (Snapdragon X70 MPSS -> en1)
+    @Published var cellAvailable: Bool = false
+    @Published var cellHelperPresent: Bool = false
+    @Published var cellStage: Int = 0
+    @Published var cellNasState: Int = -1
+    @Published var cellRat: Int = 0
+    @Published var cellMcc: Int = 0
+    @Published var cellMnc: Int = 0
+    @Published var cellRsrp: Int = -999
+    @Published var cellSimReady: Bool = false
+    @Published var cellImei: String = ""
+    @Published var cellNicUp: Bool = false
+    @Published var cellEn1Up: Bool = false
+    @Published var cellDefaultRoute: Bool = false
+    @Published var cellIp: String = ""
+    @Published var cellGw: String = ""
+    @Published var cellDns: String = ""
+    @Published var cellMtu: Int = 0
+    @Published var cellTxPkts: Int = 0
+    @Published var cellRxPkts: Int = 0
+    @Published var cellNote: String = ""
+    @Published var cellBusy: Bool = false
+    @Published var cellBusyLabel: String = ""
+
+    var cellConnected: Bool {
+        cellNicUp && cellEn1Up && !cellIp.isEmpty
+    }
+
+    var cellCarrierName: String {
+        guard cellMcc > 0 else { return "" }
+        if cellMcc == 460 {
+            switch cellMnc {
+            case 0, 2, 4, 7, 8: return "中国移动"
+            case 1, 6, 9:       return "中国联通"
+            case 3, 5, 11:      return "中国电信"
+            case 15:            return "中国广电"
+            default:            return "460-\(String(format: "%02d", cellMnc))"
+            }
+        }
+        return "\(cellMcc)-\(String(format: "%02d", cellMnc))"
+    }
+
+    var cellRatLabel: String {
+        switch cellRat {
+        case 12: return "5G"
+        case 8:  return "4G"
+        case 5, 9: return "3G"
+        case 4:  return "2G"
+        default: return cellStage >= 12 ? "蜂窝" : "5G"
+        }
+    }
+
+    var cellSignalValid: Bool {
+        cellRsrp > -150 && cellRsrp < -30
+    }
+
+    var cellStatusBadge: String {
+        if cellBusy { return cellBusyLabel.isEmpty ? "处理中…" : cellBusyLabel }
+        if !cellAvailable { return "未支持" }
+        if cellConnected {
+            let tag = cellDefaultRoute ? "主路由" : "已连接"
+            if cellSignalValid { return "\(cellRatLabel) · \(cellRsrp)dBm · \(tag)" }
+            return "\(cellRatLabel) · \(tag)"
+        }
+        if cellStage >= 12 {
+            if cellNasState == 1 { return "\(cellRatLabel) 已注册" }
+            if cellNasState == 2 { return "搜网中…" }
+            if cellNasState == 3 { return "无服务" }
+            return "基带就绪"
+        }
+        return "已关闭"
+    }
+
+    var cellDetailedSummary: String {
+        if !cellAvailable {
+            return "当前内核未导出 kern.unixnu_babylon_modem。"
+        }
+        if !cellHelperPresent {
+            return "缺少 /usr/local/bin/babylon-5g 控制脚本，请重新安装辅助组件。"
+        }
+        if cellBusy {
+            return cellBusyLabel.isEmpty ? "正在执行 5G 基带操作…" : cellBusyLabel
+        }
+        if cellConnected {
+            var parts: [String] = []
+            if !cellCarrierName.isEmpty { parts.append("\(cellCarrierName) \(cellRatLabel)") }
+            if cellSignalValid { parts.append("RSRP \(cellRsrp) dBm") }
+            parts.append("en1 \(cellIp)")
+            if !cellDns.isEmpty { parts.append("DNS \(cellDns)") }
+            parts.append(cellDefaultRoute ? "系统默认走 5G" : "保留 Wi-Fi 默认路由")
+            return parts.joined(separator: " · ")
+        }
+        if cellStage >= 12 {
+            var parts: [String] = ["MPSS 运行中"]
+            if cellSimReady { parts.append("SIM 就绪") }
+            if !cellCarrierName.isEmpty { parts.append(cellCarrierName) }
+            if cellSignalValid { parts.append("\(cellRsrp) dBm") }
+            parts.append("尚未拨号")
+            return parts.joined(separator: " · ")
+        }
+        return "基带冷启默认关闭（零待机功耗 · 严格只读 UFS 不写入任何分区）。"
+    }
+
     var usbOtgStatusSummary: String {
         guard usbOtgAvailable else {
             return "当前内核未导出 kern.unixnu_babylon_otg（升级至 RC6 内核后自动解锁）。"
@@ -259,6 +362,7 @@ final class OPDTelemetryStore: ObservableObject {
                     if self.liveFeed.orientSupported != s.orientSupported { self.liveFeed.orientSupported = s.orientSupported }
                     if self.liveFeed.sensorOrient != Int(s.sensorOrient) { self.liveFeed.sensorOrient = Int(s.sensorOrient) }
                     if self.liveFeed.awdlActive != s.awdlActive { self.liveFeed.awdlActive = s.awdlActive }
+                    self.refreshCellularStatus()
                 }
 
                 if changed {
@@ -377,8 +481,86 @@ final class OPDTelemetryStore: ObservableObject {
         }
         refreshCameraStatus()
         refreshUsbOtgStatus()
+        refreshCellularStatus()
         let rSup = bridge.readRebootTargetSupported()
         if rebootTargetSupported != rSup { rebootTargetSupported = rSup }
+    }
+
+    func refreshCellularStatus() {
+        let st = bridge.readCellularStatus()
+        let avail = (st["available"] as? Bool) ?? false
+        let helper = (st["helperPresent"] as? Bool) ?? false
+        let stage = (st["stage"] as? Int) ?? 0
+        let nas = (st["nasState"] as? Int) ?? -1
+        let rat = (st["rat"] as? Int) ?? 0
+        let mcc = (st["mcc"] as? Int) ?? 0
+        let mnc = (st["mnc"] as? Int) ?? 0
+        let rsrp = (st["rsrp"] as? Int) ?? -999
+        let sim = (st["simReady"] as? Bool) ?? false
+        let imei = (st["imei"] as? String) ?? ""
+        let nicUp = (st["nicUp"] as? Bool) ?? false
+        let en1Up = (st["en1Up"] as? Bool) ?? false
+        let defRt = (st["defaultRoute"] as? Bool) ?? false
+        let ip = (st["ip"] as? String) ?? ""
+        let gw = (st["gw"] as? String) ?? ""
+        let dns = (st["dns"] as? String) ?? ""
+        let mtu = (st["mtu"] as? Int) ?? 0
+        let tx = (st["txPkts"] as? Int) ?? 0
+        let rx = (st["rxPkts"] as? Int) ?? 0
+        let note = (st["note"] as? String) ?? ""
+        if cellAvailable != avail { cellAvailable = avail }
+        if cellHelperPresent != helper { cellHelperPresent = helper }
+        if cellStage != stage { cellStage = stage }
+        if cellNasState != nas { cellNasState = nas }
+        if cellRat != rat { cellRat = rat }
+        if cellMcc != mcc { cellMcc = mcc }
+        if cellMnc != mnc { cellMnc = mnc }
+        if cellRsrp != rsrp { cellRsrp = rsrp }
+        if cellSimReady != sim { cellSimReady = sim }
+        if cellImei != imei { cellImei = imei }
+        if cellNicUp != nicUp { cellNicUp = nicUp }
+        if cellEn1Up != en1Up { cellEn1Up = en1Up }
+        if cellDefaultRoute != defRt { cellDefaultRoute = defRt }
+        if cellIp != ip { cellIp = ip }
+        if cellGw != gw { cellGw = gw }
+        if cellDns != dns { cellDns = dns }
+        if cellMtu != mtu { cellMtu = mtu }
+        if cellTxPkts != tx { cellTxPkts = tx }
+        if cellRxPkts != rx { cellRxPkts = rx }
+        if cellNote != note { cellNote = note }
+    }
+
+    func performCellularAction(_ action: String, label: String) {
+        guard cellAvailable, cellHelperPresent, !cellBusy else { return }
+        cellBusy = true
+        cellBusyLabel = label
+        let b = bridge
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = b.runCellularAction(action)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.cellBusy = false
+                self.cellBusyLabel = ""
+                self.refreshCellularStatus()
+            }
+        }
+    }
+
+    func toggleCellularConnection() {
+        if cellConnected {
+            performCellularAction("down", label: "正在断开 5G…")
+        } else {
+            performCellularAction("up", label: "正在启动基带并拨号…")
+        }
+    }
+
+    func setCellularDefaultRoute(_ enabled: Bool) {
+        guard cellConnected else { return }
+        if enabled {
+            performCellularAction("route-5g", label: "切换 5G 主路由…")
+        } else {
+            performCellularAction("route-wifi", label: "恢复 Wi-Fi 路由…")
+        }
     }
 
     func refreshUsbOtgStatus() {
@@ -957,6 +1139,10 @@ struct OPDPopoverView: View {
                 quickSensorRow
                 // 1c. Front Camera Auto Follow-Fold Switcher (Auto | Inner | Outer)
                 frontCameraQuickRow
+                // 1d. 5G Cellular (Snapdragon X70 -> en1)
+                if telemetry.cellAvailable {
+                    cellularQuickRow
+                }
                 // 2. Battery & 80% Charge Limit
                 powerCard
                 // 3. SM8550 8-Core CPU & Wi-Fi Throughput
@@ -1114,6 +1300,70 @@ struct OPDPopoverView: View {
                 frontCamPill(title: "外屏", active: !telemetry.cameraFrontAutoFold && telemetry.cameraFrontSensor == 1) {
                     telemetry.setCameraFrontMode(1)
                 }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var cellularQuickRow: some View {
+        let titleText: String = {
+            if !telemetry.cellCarrierName.isEmpty && telemetry.cellStage >= 12 {
+                return "\(telemetry.cellCarrierName)"
+            }
+            return "5G 蜂窝"
+        }()
+        let badgeColor: Color = {
+            if telemetry.cellBusy { return .orange }
+            if telemetry.cellConnected { return telemetry.cellDefaultRoute ? .green : kCCBlue }
+            if telemetry.cellStage >= 12 && telemetry.cellNasState == 1 { return .teal }
+            return .white.opacity(0.65)
+        }()
+        return HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Image(systemName: telemetry.cellConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(telemetry.cellConnected ? .green : .white.opacity(0.72))
+                Text(titleText)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                Text(telemetry.cellStatusBadge)
+                    .font(.system(size: 9.0, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.black.opacity(0.28), in: Capsule())
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 2)
+            HStack(spacing: 4) {
+                if telemetry.cellConnected {
+                    frontCamPill(
+                        title: telemetry.cellDefaultRoute ? "主路由" : "副网口",
+                        active: telemetry.cellDefaultRoute
+                    ) {
+                        telemetry.setCellularDefaultRoute(!telemetry.cellDefaultRoute)
+                    }
+                    .disabled(telemetry.cellBusy || !telemetry.cellHelperPresent)
+                }
+                Button {
+                    telemetry.toggleCellularConnection()
+                } label: {
+                    Text(telemetry.cellBusy ? "…" : (telemetry.cellConnected ? "断开" : "连接"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            (telemetry.cellConnected ? Color.red.opacity(0.75) : Color.green.opacity(0.78)),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(telemetry.cellBusy || !telemetry.cellHelperPresent)
+                .opacity((telemetry.cellBusy || !telemetry.cellHelperPresent) ? 0.55 : 1.0)
             }
         }
         .padding(.horizontal, 10)

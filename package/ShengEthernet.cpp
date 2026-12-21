@@ -27,11 +27,16 @@
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
+extern "C" {
+#include <net/bpf.h>
+}
 #include <net/kpi_interface.h>
+#include <sys/kpi_mbuf.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "WifiAwdlIoucRing.h"
+#include "BabylonCellEth.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
 #define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5 (outputStart ... networkInterfaceNotification)
@@ -60,6 +65,8 @@ static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gAwdlLink;
 static volatile bool gAwdlEnabled;
+static int (*volatile gCellOutput)(mbuf_t);
+static volatile bool gCellLink;
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -439,11 +446,12 @@ class ShengWifiInterface : public IOEthernetInterface {
     OSDeclareDefaultStructors(ShengWifiInterface)
 public:
     bool isAwdl = false;
+    bool isCellular = false;
     const char *getNamePrefix() const override { return isAwdl ? "awdl" : "en"; }
     // The interface's ioctls arrive here (IONetworkInterface's if_ioctl: arg0 the ifnet, arg1 the request). Before the module
     // attached there is no radio to ask: ENXIO, as for a device that is not there.
     SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {
-        if (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211) {
+        if (!isCellular && (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211)) {
             int (*request)(unsigned long, void *) = isAwdl ? gAwdlRequest : gWifiRequest;
             if (!request || !arg1) return ENXIO;
             if (!isAwdl && gAwdlEnabled) {
@@ -483,7 +491,7 @@ public:
     }
     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
-        if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
+        if (isCellular || type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
         if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
@@ -497,7 +505,7 @@ public:
     // says so); the family takes it between init and the attach. Named once the network stack attached it: the framework
     // looks the service up by that property.
     IOReturn attachToDataLinkLayer(IOOptionBits options, void *parameter) override {
-        setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
+        if (!isCellular) setInterfaceSubType(IFNET_SUBFAMILY_WIFI);
         const IOReturn result = IOEthernetInterface::attachToDataLinkLayer(options, parameter);
         if (result == kIOReturnSuccess) {
             char name[16];
@@ -533,6 +541,7 @@ class ShengEthernet : public IOEthernetController {
     uint8_t address[6] = {};
 public:
     bool isAwdl = false;
+    bool isCellular = false;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     // The family's start waits for IOBSD unless the controller says not to; that wait needs IOResources matched, which it is not while
@@ -542,6 +551,7 @@ public:
         ShengWifiInterface *made = OSTypeAlloc(ShengWifiInterface);
         if (made) {
             made->isAwdl = isAwdl;
+            made->isCellular = isCellular;
             if (!made->init(this)) OSSafeReleaseNULL(made);
         }
         return made;
@@ -554,7 +564,7 @@ public:
     IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput) override {
         if (!checksumMask) return kIOReturnBadArgument;
         *checksumMask = 0;
-        if (isAwdl || checksumFamily != kChecksumFamilyTCPIP) return kIOReturnUnsupported;
+        if (isCellular || isAwdl || checksumFamily != kChecksumFamilyTCPIP) return kIOReturnUnsupported;
         uint32_t hwCsum = 1;
         PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum);
         if (!hwCsum) return kIOReturnUnsupported;
@@ -568,7 +578,7 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
+        link(isCellular ? gCellLink : (isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink)));
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
@@ -584,7 +594,7 @@ public:
     // which turns transient ring pressure into fatal socket EPERM / TLS handshake aborts.
     UInt32 outputPacket(mbuf_t packet, void *) override {
 #ifndef SHENG_WIFI_TX_HOST_TEST
-        int (*output)(mbuf_t) = isAwdl ? gAwdlOutput : gWifiOutput;
+        int (*output)(mbuf_t) = isCellular ? gCellOutput : (isAwdl ? gAwdlOutput : gWifiOutput);
 #else
         int (*output)(mbuf_t) = gWifiOutput;
 #endif
@@ -616,9 +626,26 @@ OSDefineMetaClassAndStructors(ShengEthernet, IOEthernetController)
 
 static ShengEthernet *volatile gController;      // the started en0 controller (never stopped)
 static ShengEthernet *volatile gAwdlController;  // optional awdl0 controller (boot-arg awdl=1)
+static ShengEthernet *volatile gCellController;  // optional en1 cellular virtual Ethernet controller
 
 bool ShengEthernet::start(IOService *provider)
 {
+    if (isCellular) {
+        memcpy(address, kBabylonCellHostMac, sizeof address);
+        if (!IOEthernetController::start(provider)) return false;
+        OSDictionary *media = OSDictionary::withCapacity(1);
+        IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto), 1000ULL * 1000 * 1000);
+        bool ok = media && auto1g && IONetworkMedium::addMedium(media, auto1g) && publishMediumDictionary(media);
+        medium = ok ? IONetworkMedium::getMediumWithType(getMediumDictionary(), auto1g->getType()) : nullptr;
+        OSSafeReleaseNULL(auto1g);
+        OSSafeReleaseNULL(media);
+        if (!ok || !medium || !setSelectedMedium(medium)) return false;
+        setProperty("IOBuiltin", false);
+        setProperty("IOModel", "Snapdragon X70 5G Cellular Ethernet");
+        if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+        interface->registerService();
+        return true;
+    }
     if (!radioAddress(address) || !IOEthernetController::start(provider)) return false;
     if (isAwdl) {
         // Matches Ath12kWifi nw_p2p_derive_mac(primary, 1) and WifiAwdlCore.h sheng_awdl_derive_mac().
@@ -784,5 +811,65 @@ extern "C" void sheng_ethernet_probe(void)
     if (!PE_parse_boot_argn("ethernet", &enabled, sizeof enabled) || enabled != 1) return;
     thread_t thread = nullptr;
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+
+// On-demand native macOS Ethernet NIC (en1) for babylon 5G cellular Raw-IP bridge.
+extern "C" bool babylon_cellular_nic_create(int (*output)(mbuf_t))
+{
+    if (!output) return false;
+    gCellOutput = output;
+    if (gCellController) return true;
+    if (sheng_ethernet_state != 1) return false;
+    IOService *parent = IOService::getResourceService();
+    ShengEthernet *ctrl = OSTypeAlloc(ShengEthernet);
+    if (!parent || !ctrl) { OSSafeReleaseNULL(ctrl); return false; }
+    ctrl->isCellular = true;
+    bool attached = false;
+    if (ctrl->init(nullptr) && (attached = ctrl->attach(parent)) && ctrl->start(parent)) {
+        ctrl->registerService();
+        ctrl->retain();
+        gCellController = ctrl;
+        OSSafeReleaseNULL(ctrl);
+        return true;
+    }
+    if (attached) ctrl->detach(parent);
+    OSSafeReleaseNULL(ctrl);
+    return false;
+}
+
+extern "C" void babylon_cellular_nic_link(bool up)
+{
+    gCellLink = up;
+    ShengEthernet *ctrl = gCellController;
+    if (ctrl && ctrl->enabled) ctrl->link(up);
+}
+
+extern "C" ifnet_t babylon_cellular_nic_ifnet(void)
+{
+    ShengEthernet *ctrl = gCellController;
+    return ctrl ? ctrl->bsdIfnet() : nullptr;
+}
+
+extern "C" bool babylon_cellular_nic_rx_frame(const uint8_t *frame, size_t len)
+{
+    ShengEthernet *ctrl = gCellController;
+    if (!ctrl || !frame || len < BABYLON_CELL_ETH_HDR_LEN || len > 2048u) return false;
+    ifnet_t ifp = ctrl->bsdIfnet();
+    if (!ifp) return false;
+    mbuf_t m = nullptr;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, len, nullptr, &m) != 0 || !m) return false;
+    if (mbuf_copyback(m, 0, len, frame, MBUF_DONTWAIT) != 0) {
+        mbuf_freem(m);
+        return false;
+    }
+    mbuf_pkthdr_setlen(m, len);
+    mbuf_pkthdr_setrcvif(m, ifp);
+    bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
+    mbuf_pkthdr_setheader(m, mbuf_data(m));
+    mbuf_adj(m, BABYLON_CELL_ETH_HDR_LEN);
+    mbuf_setnextpkt(m, nullptr);
+    if (ifnet_input(ifp, m, nullptr) != 0) return false;
+    ifnet_stat_increment_in(ifp, 1, len, 0);
+    return true;
 }
 #endif

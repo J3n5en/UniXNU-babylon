@@ -146,7 +146,27 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         q->remote_count = 0;
         q->hello_received = 0;
         break;
-    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service) */
+    case QCOM_QRTR_NEW_LOOKUP:
+        if (size >= CTRL_BYTES) {
+            const uint32_t lsvc = le32(data + 4), linst = le32(data + 8);
+            uint8_t pkt[CTRL_BYTES];
+            for (unsigned i = 0; i < q->local_count; ++i) {
+                if (!q->local[i].service) continue;
+                if (lsvc && q->local[i].service != lsvc) continue;
+                if (linst && q->local[i].instance != linst) continue;
+                put32(pkt, QCOM_QRTR_NEW_SERVER);
+                put32(pkt + 4, q->local[i].service);
+                put32(pkt + 8, q->local[i].instance);
+                put32(pkt + 12, q->local_node);
+                put32(pkt + 16, q->local[i].port);
+                emit(q, QCOM_QRTR_NEW_SERVER, QCOM_QRTR_PORT_CTRL, src_node, src_port, pkt, CTRL_BYTES);
+            }
+            put32(pkt, QCOM_QRTR_NEW_SERVER);
+            put32(pkt + 4, 0); put32(pkt + 8, 0); put32(pkt + 12, 0); put32(pkt + 16, 0);
+            emit(q, QCOM_QRTR_NEW_SERVER, QCOM_QRTR_PORT_CTRL, src_node, src_port, pkt, CTRL_BYTES);
+        }
+        break;
+    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING */
         break;
     }
     return 0;

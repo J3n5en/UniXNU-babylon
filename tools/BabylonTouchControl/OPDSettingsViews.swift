@@ -614,6 +614,68 @@ struct OPDPowerSystemSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("5G 蜂窝网络（Snapdragon X70 · en1）") {
+                HStack(spacing: 8) {
+                    Label(
+                        telemetry.cellConnected
+                            ? "\(telemetry.cellCarrierName.isEmpty ? "5G 蜂窝" : telemetry.cellCarrierName) · \(telemetry.cellRatLabel) 已连接"
+                            : (telemetry.cellStage >= 12 ? "基带运行中（未拨号）" : "5G 基带未启动"),
+                        systemImage: telemetry.cellConnected ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
+                    )
+                    .foregroundStyle(telemetry.cellConnected ? .green : .primary)
+                    Spacer()
+                    if telemetry.cellBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button(telemetry.cellConnected ? "断开数据" : "启动并连接 5G") {
+                        telemetry.toggleCellularConnection()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(telemetry.cellConnected ? .red : .green)
+                    .disabled(!telemetry.cellAvailable || !telemetry.cellHelperPresent || telemetry.cellBusy)
+                }
+
+                Toggle("将 5G 虚拟网卡（en1）设为系统默认网络路由", isOn: Binding(
+                    get: { telemetry.cellDefaultRoute },
+                    set: { telemetry.setCellularDefaultRoute($0) }
+                ))
+                .disabled(!telemetry.cellConnected || telemetry.cellBusy)
+
+                Text(telemetry.cellDetailedSummary)
+                    .font(.caption)
+                    .foregroundStyle(telemetry.cellConnected ? .green : .secondary)
+
+                if telemetry.cellStage >= 12 {
+                    HStack(spacing: 12) {
+                        if !telemetry.cellIp.isEmpty {
+                            Text("IP \(telemetry.cellIp)").monospacedDigit()
+                        }
+                        if telemetry.cellMtu > 0 {
+                            Text("MTU \(telemetry.cellMtu)").monospacedDigit()
+                        }
+                        Text("收 \(telemetry.cellRxPkts) / 发 \(telemetry.cellTxPkts) 包").monospacedDigit()
+                        Spacer()
+                        if !telemetry.cellImei.isEmpty {
+                            Text("IMEI \(telemetry.cellImei)").monospacedDigit()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        Button("刷新信号状态") {
+                            telemetry.performCellularAction("query", label: "刷新信号中…")
+                        }
+                        .disabled(telemetry.cellBusy || !telemetry.cellHelperPresent)
+
+                        Button("关闭基带省电", role: .destructive) {
+                            telemetry.performCellularAction("stop", label: "正在关闭基带…")
+                        }
+                        .disabled(telemetry.cellBusy || !telemetry.cellHelperPresent)
+                    }
+                }
+            }
+
             Section("USB-C OTG 外设连接（kern.unixnu_babylon_otg）") {
                 Picker("USB-C 运行模式", selection: Binding(
                     get: { telemetry.usbOtgMode },
