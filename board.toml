@@ -78,7 +78,8 @@
 "MEMORY_PROTECTION" = "TRUE"
 "SHIP_MODE" = "FALSE"
 "BUILDID_STRING" = "babylon-research"
-"SHENG_BOOT_GUARD" = "1"
+"SHENG_BOOT_GUARD" = "0"
+"SHENG_QUIET_BOOT" = "1"
 "SHENG_FB_WIDTH" = "2160"
 "SHENG_FB_HEIGHT" = "1916"
 
@@ -319,7 +320,7 @@ ramdisk_max_bytes = 199229440
 # aks-sls=3 enables AppleKeyStoreState soft screen-lock and selector 43 handling on both iPadOS 27 and macOS 27.3.
 # aks-data-identity=2 + aks-keybag=1 enable persistent software keybag (/private/var/.unixnu-aks-keybag-v1) on macOS 27.3.
 # dpu-vblank=1 enables SM8550 DPU 9.0 hardware VSync (CMD-mode INTF_1/INTF_2 TEAR RD_PTR on babylon).
-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root-base=36665600", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=5", "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=2", "fingerprint=1", "cpufreq=4", "dpu-scanout=2", "dpu-vblank=1", "babylon-sec-off=2", "babylon-sec-touch=1", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "ca-fb-8bit=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0"]
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root-base=36665600", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=5", "touch-hid=1", "buttons=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=2", "fingerprint=1", "cpufreq=4", "dpu-scanout=2", "dpu-vblank=1", "babylon-sec-off=2", "babylon-sec-touch=1", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "ca-fb-8bit=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "vm_compression_limit=163840", "ci-mps=0"]
 
 # Signed-text fixups applied when each page passes code-signing validation:
 # 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (26C5035r dyld_shared_cache_arm64e.03 +0x5de1134): keep 8-bit BGRA

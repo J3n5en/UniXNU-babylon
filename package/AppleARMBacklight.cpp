@@ -182,7 +182,10 @@ static bool sendOledDcs51To(volatile uint32_t *dsiVa, uint32_t dbv) {
         babylon_dsi_cmd_lock();
         const uint32_t gdsc = gDispCc.va[SHENG_DISP_CC_MDSS_GDSC / 4];
         const uint32_t ahb = gDispCc.va[SHENG_DISP_CC_AHB_CBCR / 4];
+        const uint32_t mdp = gDispCc.va[SHENG_DISP_CC_MDP_CBCR / 4];
+        const uint32_t esc0 = gDispCc.va[SHENG_DISP_CC_ESC0_CBCR / 4];
         if (sheng_disp_mmio_clocks_ready(gdsc, ahb) &&
+            sheng_disp_cbcr_is_running(mdp) && sheng_disp_cbcr_is_running(esc0) &&
             (dsiVa[sheng_dsi_reg_off(SHENG_DSI_XML_CTRL) / 4] & SHENG_DSI_CTRL_ENABLE)) {
             memcpy(gDsiDmaVa, pkt, sizeof pkt);
             __asm__ volatile("dc cvac, %0\ndsb sy" :: "r"(gDsiDmaVa) : "memory");
@@ -213,7 +216,10 @@ static bool sendOledDcs51To(volatile uint32_t *dsiVa, uint32_t dbv) {
 // babylon OLED MIPI DCS 0x51 (12-bit linear DBV 0x004..0xFFF mapped from physical milli-nits) over DSI0/DSI1 CMD DMA (backlight=2).
 bool sendOledDcs51(uint32_t level2047) {
     const uint32_t dbv = oledDbvForLevel(level2047);
-    if (dbv > 0u) __atomic_store_n(&gOledLastDbv, dbv, __ATOMIC_RELEASE);
+    if (dbv > 0u) {
+        __atomic_store_n(&gOledLastDbv, dbv, __ATOMIC_RELEASE);
+        if (&sheng_display_standby_wait_awake) sheng_display_standby_wait_awake();
+    }
     const uint32_t dispMode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
     bool done = false;
     bool touched = false;

@@ -100,6 +100,8 @@ static bool babylonSendDsiPacket(uint64_t dsiBase, const uint8_t *pkt, uint32_t 
                 const uint32_t intrOff = sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL) / 4;
                 babylon_dsi_cmd_lock();
                 if (sheng_disp_mmio_clocks_ready(cc[SHENG_DISP_CC_MDSS_GDSC / 4], cc[SHENG_DISP_CC_AHB_CBCR / 4]) &&
+                    sheng_disp_cbcr_is_running(cc[SHENG_DISP_CC_MDP_CBCR / 4]) &&
+                    sheng_disp_cbcr_is_running(cc[SHENG_DISP_CC_ESC0_CBCR / 4]) &&
                     (dsi[ctrlOff] & SHENG_DSI_CTRL_ENABLE)) {
                     uint8_t *va = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress() + kDmaOff);
                     memcpy(va, pkt, bytes);
@@ -745,6 +747,7 @@ extern "C" size_t babylon_ulps_format_status(char *out, size_t cap) {
 
 extern "C" int babylon_set_active_display(uint32_t mode) {
     if (mode > 3u) return -22;
+    if (&sheng_display_standby_wait_awake) sheng_display_standby_wait_awake();
     const uint32_t prev = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
     __atomic_store_n(&babylon_active_display, mode, __ATOMIC_RELEASE);
     if (mode == 0u) {

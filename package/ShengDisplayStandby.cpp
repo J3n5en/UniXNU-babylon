@@ -27,6 +27,12 @@ int sheng_panel_power_wanted(int system_sleep);
 int sheng_panel_power_is_off(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
+void babylon_dsi_cmd_lock(void) __attribute__((weak_import));
+void babylon_dsi_cmd_unlock(void) __attribute__((weak_import));
+uint32_t babylon_oled_current_dbv(void) __attribute__((weak_import));
+void sheng_dpu9_reset_layout(void) __attribute__((weak_import));
+extern volatile uint32_t babylon_active_display __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
 static inline void cleanDmaLine(const void *va) {
@@ -251,8 +257,10 @@ bool captureBaselineIfNeeded(StandbyState *st) {
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
         const uint32_t ctrl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
-        if ((ctrl & (SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_VID_MODE_EN)) !=
-            (SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_VID_MODE_EN)) {
+        const uint32_t needMask = st->vblankCmdMode
+            ? (SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_CMD_MODE_EN)
+            : (SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_VID_MODE_EN);
+        if ((ctrl & needMask) != needMask) {
             return false;
         }
         st->savedDsiCtrl[i] = ctrl;
@@ -271,8 +279,10 @@ bool captureBaselineIfNeeded(StandbyState *st) {
 // v2.7. tag names the packet in the audit (the DCS code of a short write).
 bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, bool inVideoMode, uint8_t tag) {
     if (!st->dmaBuf || !st->dmaPa || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    if (st->vblankCmdMode) inVideoMode = false;
     const uint64_t t0 = mach_absolute_time();
     const uint8_t dcsCmd = tag;
+    if (&babylon_dsi_cmd_lock) babylon_dsi_cmd_lock();
 
     // 1. Copy the packet into the DMA page and clean it to PoC DRAM, one 64-byte line at a time.
     memcpy(st->dmaBuf, packet, bytes);
@@ -281,6 +291,9 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, 
     // 2. Ensure LP + FROM_FRAME_BUFFER + CMD_MODE_EN + ENABLE on both links; clear stale CMD_DMA_DONE.
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
+        for (unsigned w = 0; w < 200u && (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_DMA_BUSY); ++w) {
+            IODelay(10);
+        }
         const uint32_t dmaCtl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
              (dmaCtl & ~SHENG_DSI_CMD_DMA_BROADCAST_EN) |
@@ -332,6 +345,7 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, 
         if (poll < 40) IODelay(50);
         else IOSleep(1);
     }
+    if (&babylon_dsi_cmd_unlock) babylon_dsi_cmd_unlock();
 
     const uint64_t us = elapsedUs(t0);
     st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
@@ -344,6 +358,62 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, 
     IOLog("sheng disp standby: DCS 0x%02x timeout (vid=%u dsi0=%u dsi1=%u %llu us)\n",
           dcsCmd, inVideoMode ? 1u : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
     return false;
+}
+
+bool sendSingleDsiPacket(StandbyState *st, unsigned idx, const uint8_t *packet, uint32_t bytes, uint8_t tag) {
+    if (!st->dmaBuf || !st->dmaPa || idx >= 2u || !st->dsi[idx].va || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    const uint64_t t0 = mach_absolute_time();
+    const uintptr_t va = st->dsi[idx].va;
+    if (&babylon_dsi_cmd_lock) babylon_dsi_cmd_lock();
+    memcpy(st->dmaBuf, packet, bytes);
+    for (uint32_t line = 0; line < bytes; line += 64u) cleanDmaLine(reinterpret_cast<const uint8_t *>(st->dmaBuf) + line);
+    for (unsigned w = 0; w < 200u && (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_DMA_BUSY); ++w) {
+        IODelay(10);
+    }
+    const uint32_t dmaCtl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
+    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
+         (dmaCtl & ~SHENG_DSI_CMD_DMA_BROADCAST_EN) | SHENG_DSI_CMD_DMA_FROM_FB | SHENG_DSI_CMD_DMA_LOW_POWER);
+    const uint32_t ctrl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
+    const uint32_t wantCtrl = sheng_dsi_ctrl_for_lp_cmd(st->savedDsiCtrl[idx]);
+    if (ctrl != wantCtrl) wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), wantCtrl);
+    const uint32_t intr0 = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL), sheng_dsi_intr_clear_word(intr0, SHENG_DSI_IRQ_CMD_DMA_DONE));
+    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), static_cast<uint32_t>(st->dmaPa));
+    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
+    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
+    bool done = false;
+    for (unsigned poll = 0; poll < 2000 && !done; ++poll) {
+        const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+        if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL), sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
+            done = true;
+            break;
+        }
+        if (poll < 40) IODelay(50);
+        else IOSleep(1);
+    }
+    if (&babylon_dsi_cmd_unlock) babylon_dsi_cmd_unlock();
+    const uint64_t us = elapsedUs(t0);
+    st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
+    if (done) { ++st->audit.dcs_tx_ok; return true; }
+    ++st->audit.dcs_tx_fail;
+    st->audit.last_err = -(int32_t)(0x100 + tag + (idx == 0u ? 0x1000 : 0x2000));
+    return false;
+}
+
+bool sendSingleDsiDcsShort(StandbyState *st, unsigned idx, uint8_t dcsCmd) {
+    const uint32_t word = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 0, 0u, 1);
+    uint8_t packet[4];
+    memcpy(packet, &word, sizeof packet);
+    return sendSingleDsiPacket(st, idx, packet, sizeof packet, dcsCmd);
+}
+
+bool sendSingleDsiDbv(StandbyState *st, unsigned idx, uint16_t dbv) {
+    const uint8_t pkt[8] = {
+        0x03u, 0x00u, 0x39u, static_cast<uint8_t>(SHENG_MSM_DSI_DMA_FLAG_LAST | SHENG_MSM_DSI_DMA_FLAG_LONG),
+        0x51u, static_cast<uint8_t>((dbv >> 8) & 0x0fu), static_cast<uint8_t>(dbv & 0xffu), 0x00u
+    };
+    return sendSingleDsiPacket(st, idx, pkt, sizeof pkt, 0x51u);
 }
 
 // One 4-byte MIPI DCS short write (0 params).
@@ -523,62 +593,71 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     }
     vblankSuspend(st);
 
-    // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
-    if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, true)) {
+    // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) -> 35/50 ms.
+    const bool vidMode = !st->vblankCmdMode;
+    if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, vidMode)) {
         restoreDsiVideoRegs(st);
         vblankResume(st);
         return false;
     }
-    IOSleep(50);
+    IOSleep(vidMode ? 50 : 35);
 
-    // 2. Send Dual-DSI LP DCS 0x10 (SLEEP_IN) in BLLP -> 120 ms.
-    if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_ENTER_SLEEP_MODE, true)) {
+    // 2. Send Dual-DSI LP DCS 0x10 (SLEEP_IN) -> 120 ms.
+    if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_ENTER_SLEEP_MODE, vidMode)) {
         // Recover panel visibility before returning failure.
-        (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+        (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, vidMode);
         restoreDsiVideoRegs(st);
         vblankResume(st);
         return false;
     }
     IOSleep(120);
 
-    // 3. Stop DPU INTF_1 & INTF_2 timing engines and wait for frame end (INTF_STATUS bit 0 == 0).
-    wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 0u);
-    wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 0u);
-    bool intfStopped = false;
-    for (unsigned ms = 0; ms < 35; ++ms) {
-        const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
-        const uint32_t s2 = rd32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS);
-        if (((s1 | s2) & SHENG_DISP_INTF_STATUS_ACTIVE) == 0u) {
-            intfStopped = true;
-            break;
+    // 3. Video mode: stop DPU INTF_1 & INTF_2 timing engines (CMD-mode panels already have TIMING_EN == 0).
+    if (vidMode) {
+        wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 0u);
+        wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 0u);
+        bool intfStopped = false;
+        for (unsigned ms = 0; ms < 35; ++ms) {
+            const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
+            const uint32_t s2 = rd32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS);
+            if (((s1 | s2) & SHENG_DISP_INTF_STATUS_ACTIVE) == 0u) {
+                intfStopped = true;
+                break;
+            }
+            IOSleep(1);
         }
-        IOSleep(1);
-    }
-    if (!intfStopped) {
-        ++st->audit.intf_stop_fail;
-        st->audit.last_err = -21;
-        // Restore INTF & wake panel cleanly.
-        wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
-        wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
-        (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, true);
-        IOSleep(120);
-        (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
-        restoreDsiVideoRegs(st);
-        vblankResume(st);
-        return false;
+        if (!intfStopped) {
+            ++st->audit.intf_stop_fail;
+            st->audit.last_err = -21;
+            // Restore INTF & wake panel cleanly.
+            wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
+            wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
+            (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, true);
+            IOSleep(120);
+            (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+            restoreDsiVideoRegs(st);
+            vblankResume(st);
+            return false;
+        }
     }
 
-    // 4. Pause Dual-DSI video/cmd engines and soft-reset FSMs so CMD engine is unblocked on wake.
+    // 4. Pause Dual-DSI engines (and release CLKLN_HS_FORCE_REQUEST in CMD mode); video mode also soft-resets FSMs.
+    if (&babylon_dsi_cmd_lock) babylon_dsi_cmd_lock();
     for (unsigned i = 0; i < 2; ++i) {
         wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL),
              sheng_dsi_ctrl_paused(st->savedDsiCtrl[i]));
+        if (!vidMode) {
+            wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_LANE_CTRL), 0u);
+        }
     }
-    dsiSwReset(st, 0u);
-    dsiSwReset(st, 1u);
+    if (vidMode) {
+        dsiSwReset(st, 0u);
+        dsiSwReset(st, 1u);
+    }
+    if (&babylon_dsi_cmd_unlock) babylon_dsi_cmd_unlock();
 
-    // 4b. kern.unixnu_panel_bias_sleep: turn panel bias off once it is in SLEEP_IN and nothing scans out
-    //     (ShengPanelPower.cpp; wake brings the panel up from cold).
-    if (sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
+    // 4b. kern.unixnu_panel_bias_sleep: turn panel bias off once it is in SLEEP_IN (video-mode LCD only).
+    if (vidMode && sheng_panel_power_wanted(st->inSystemSleep ? 1 : 0)) (void)sheng_panel_power_off();
 
     // 5. Stage 1D (disp-standby=3): gate active DISP_CC branch clocks (never AHB / MDSS_GDSC).
     if (gateClocks) {
@@ -604,6 +683,7 @@ bool executeExitStandby(StandbyState *st) {
     }
 
     // 2. Restore DSI clock/DMA/lane config and enable LP command mode (VID_MODE_EN=0).
+    if (&babylon_dsi_cmd_lock) babylon_dsi_cmd_lock();
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CLK_CTRL),
@@ -615,11 +695,11 @@ bool executeExitStandby(StandbyState *st) {
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL),
              sheng_dsi_ctrl_for_lp_cmd(st->savedDsiCtrl[i]));
     }
+    if (&babylon_dsi_cmd_unlock) babylon_dsi_cmd_unlock();
     IODelay(200);
 
-    // 2b. A panel whose bias went off comes up from cold first: rails, reset pulses, init sequence with the DSC picture parameter set
-    //     (ShengPanelPower.cpp, matching nt36532e_prepare); sleep-out and display-on below finish it.
-    if (sheng_panel_power_is_off()) {
+    // 2b. A panel whose bias went off comes up from cold first (video-mode LCD only).
+    if (!st->vblankCmdMode && sheng_panel_power_is_off()) {
         if (sheng_panel_power_on(panelSend, st) != 0) ok = false;
     }
 
@@ -628,43 +708,71 @@ bool executeExitStandby(StandbyState *st) {
         ok = false;
     }
     IOSleep(120);
-    if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, false)) {
-        ok = false;
-    }
-    IOSleep(20);
 
-    // 4. Switch Dual-DSI back to exact bootloader video+cmd mode (0x1f7).
-    for (unsigned i = 0; i < 2; ++i) {
-        const uintptr_t va = st->dsi[i].va;
-        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), sheng_dsi_ctrl_paused(st->savedDsiCtrl[i]));
-    }
-    IODelay(50);
-    for (unsigned i = 0; i < 2; ++i) {
-        const uintptr_t va = st->dsi[i].va;
-        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
-        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
-    }
-
-    // 5. Re-enable DPU INTF_1 & INTF_2 timing engines and confirm active + frame counter advancing.
-    const uint32_t fcBefore = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-    wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
-    wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
-    bool intfStarted = false;
-    for (unsigned ms = 0; ms < 40; ++ms) {
-        const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
-        const uint32_t s2 = rd32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS);
-        const uint32_t fc = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-        if ((s1 & SHENG_DISP_INTF_STATUS_ACTIVE) && (s2 & SHENG_DISP_INTF_STATUS_ACTIVE) && fc != fcBefore) {
-            intfStarted = true;
-            break;
+    if (st->vblankCmdMode) {
+        // Dual-OLED CMD mode (babylon): wake ONLY the active display panel and restore its OLED DBV.
+        const uint32_t disp = (&babylon_active_display) ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
+        uint32_t dbv = (&babylon_oled_current_dbv) ? babylon_oled_current_dbv() : 0x13cu;
+        if (dbv == 0u) dbv = 0x13cu;
+        if (disp == 0u) {
+            if (!sendSingleDsiDcsShort(st, 0u, SHENG_MIPI_DCS_SET_DISPLAY_ON)) ok = false;
+            (void)sendSingleDsiDbv(st, 0u, static_cast<uint16_t>(dbv));
+        } else if (disp == 1u) {
+            if (!sendSingleDsiDcsShort(st, 1u, SHENG_MIPI_DCS_SET_DISPLAY_ON)) ok = false;
+            (void)sendSingleDsiDbv(st, 1u, static_cast<uint16_t>(dbv));
+        } else {
+            if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, false)) ok = false;
+            (void)sendSingleDsiDbv(st, 0u, static_cast<uint16_t>(dbv));
+            (void)sendSingleDsiDbv(st, 1u, static_cast<uint16_t>(dbv));
         }
-        IOSleep(1);
-    }
-    if (!intfStarted) {
-        ++st->audit.intf_start_fail;
-        st->audit.last_err = -22;
-        ok = false;
-        IOLog("sheng disp standby: INTF restart frame count stalled (fc=%u)\n", fcBefore);
+        IOSleep(20);
+        if (&babylon_dsi_cmd_lock) babylon_dsi_cmd_lock();
+        for (unsigned i = 0; i < 2; ++i) {
+            const uintptr_t va = st->dsi[i].va;
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
+        }
+        if (&babylon_dsi_cmd_unlock) babylon_dsi_cmd_unlock();
+        if (&sheng_dpu9_reset_layout) sheng_dpu9_reset_layout();
+    } else {
+        if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, false)) {
+            ok = false;
+        }
+        IOSleep(20);
+
+        // 4. Switch Dual-DSI back to exact bootloader video+cmd mode (0x1f7).
+        for (unsigned i = 0; i < 2; ++i) {
+            const uintptr_t va = st->dsi[i].va;
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), sheng_dsi_ctrl_paused(st->savedDsiCtrl[i]));
+        }
+        IODelay(50);
+        for (unsigned i = 0; i < 2; ++i) {
+            const uintptr_t va = st->dsi[i].va;
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
+        }
+
+        // 5. Re-enable DPU INTF_1 & INTF_2 timing engines and confirm active + frame counter advancing.
+        const uint32_t fcBefore = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
+        wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
+        wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
+        bool intfStarted = false;
+        for (unsigned ms = 0; ms < 40; ++ms) {
+            const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
+            const uint32_t s2 = rd32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS);
+            const uint32_t fc = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
+            if ((s1 & SHENG_DISP_INTF_STATUS_ACTIVE) && (s2 & SHENG_DISP_INTF_STATUS_ACTIVE) && fc != fcBefore) {
+                intfStarted = true;
+                break;
+            }
+            IOSleep(1);
+        }
+        if (!intfStarted) {
+            ++st->audit.intf_start_fail;
+            st->audit.last_err = -22;
+            ok = false;
+            IOLog("sheng disp standby: INTF restart frame count stalled (fc=%u)\n", fcBefore);
+        }
     }
 
     vblankResume(st);
@@ -691,14 +799,19 @@ void standbyWorkerThread(void *arg, wait_result_t) {
         uint64_t sleepDeadline = 0;
 
         for (;;) {
-            const bool targetSleep = st->wantOff || st->inSystemSleep;
+            // In CMD-mode Dual-OLED (babylon), only enter deep display standby during PM system sleep so brief
+            // awake blanking, lockscreen veil, and fold-switch transitions never stall on gated DISP_CC clocks.
+            const bool effWantOff = st->vblankCmdMode ? false : st->wantOff;
+            const bool sysSleep = st->inSystemSleep ||
+                (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+            const bool targetSleep = effWantOff || sysSleep;
             const struct sheng_disp_standby_decision d = sheng_disp_standby_plan(
-                st->mode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, st->audit.consec_timeouts);
+                st->mode, st->state, effWantOff ? 1 : 0, sysSleep ? 1 : 0, st->audit.consec_timeouts);
 
             if (d.action == SHENG_DISP_ACTION_ENTER_SOFT || d.action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
                 // Honor 500 ms debounce on screen-off (skip debounce on urgent system WillSleep).
                 const uint64_t now = mach_absolute_time();
-                if (!st->inSystemSleep && targetSleep && st->offRequestedAt != 0 &&
+                if (!sysSleep && targetSleep && st->offRequestedAt != 0 &&
                     now < st->offRequestedAt + debounceAbs) {
                     sleepDeadline = st->offRequestedAt + debounceAbs;
                     assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, sleepDeadline);
@@ -785,9 +898,20 @@ void standbyWaitAwakeSlow() {
     const uint64_t deadline = mach_absolute_time() + timeoutAbs;
 
     IOLockLock(st->lock);
+    const bool sysSleepNow = st->inSystemSleep ||
+        (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+    if (sysSleepNow && !st->clocksGated) {
+        // Late lockscreen/Compositor frame while PM system sleep is active (DISP_CC still clocked): do not wake the display mid-sleep.
+        IOLockUnlock(st->lock);
+        return;
+    }
     st->wantOff = false;
-    st->inSystemSleep = false;
     st->offRequestedAt = 0;
+    if (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED) {
+        __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(st->lock);
+        return;
+    }
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_AWAKE && st->state != SHENG_DISP_STATE_FAULTED) {
         if (mach_absolute_time() >= deadline) {
@@ -854,8 +978,13 @@ extern "C" void sheng_display_standby_probe(void) {
     st->active = true;
     IOLockUnlock(st->lock);
 
-    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread ONLY when disp-standby >= 1
-    // (dpu-vblank=1 alone on CMD-mode OLED devices like babylon must never touch LCD standby paths).
+    // Auto-detect Video-mode (INTF_1 TIMING_EN bit 0 == 1) vs Command-mode OLED (TIMING_EN == 0, TEAR RD_PTR).
+    if (st->mdp.va) {
+        const uint32_t intf1TimingEn = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN);
+        st->vblankCmdMode = (intf1TimingEn & 1u) == 0u;
+    }
+
+    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread when disp-standby >= 1.
     if (mode > 0u) {
         if (allocateDmaBuffer(st)) {
             thread_t thread = nullptr;
@@ -876,10 +1005,7 @@ extern "C" void sheng_display_standby_probe(void) {
     }
 
     if (vblankEn != 0u && &armcpu_spi_attach && st->mdss.va && st->mdp.va) {
-        // Auto-detect Video-mode (INTF_1 TIMING_EN bit 0 == 1) vs Command-mode OLED (TIMING_EN == 0, TEAR RD_PTR).
-        const uint32_t intf1TimingEn = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN);
-        const bool cmdMode = (intf1TimingEn & 1u) == 0u;
-        st->vblankCmdMode = cmdMode;
+        const bool cmdMode = st->vblankCmdMode;
         if (cmdMode) {
             st->vblankEnOff[0]  = SHENG_DISP_MDP_INTF1_TEAR_EN;
             st->vblankStOff[0]  = SHENG_DISP_MDP_INTF1_TEAR_STATUS;
@@ -966,7 +1092,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return;
     uint64_t timeoutAbs = 0;
-    nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &timeoutAbs);
+    nanoseconds_to_absolutetime(800ull * NSEC_PER_MSEC, &timeoutAbs);
     const uint64_t deadline = mach_absolute_time() + timeoutAbs;
 
     IOLockLock(st->lock);
@@ -974,6 +1100,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
         IOLockUnlock(st->lock);
         return;
     }
+    __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
     st->inSystemSleep = true;
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_ASLEEP && st->state != SHENG_DISP_STATE_FAULTED) {
