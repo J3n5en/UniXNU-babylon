@@ -22,6 +22,7 @@
 #include <pwd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <atomic>
@@ -192,6 +193,8 @@ bool localVerifyAdminPasswordFallback(const std::string &username,
 @interface BabylonWindowHolder : NSObject
 @property (nonatomic, strong, nullable) BabylonUnlockWindow *window;
 @property (nonatomic, strong, nullable) id screenObserver;
+@property (nonatomic, strong, nullable) id sleepObserver;
+@property (nonatomic, strong, nullable) id wakeObserver;
 - (void)teardown;
 @end
 
@@ -199,18 +202,27 @@ bool localVerifyAdminPasswordFallback(const std::string &username,
 - (void)teardown {
     BabylonUnlockWindow *win = nil;
     id obs = nil;
+    id sleepObs = nil;
+    id wakeObs = nil;
     @synchronized (self) {
         win = self.window;
         obs = self.screenObserver;
+        sleepObs = self.sleepObserver;
+        wakeObs = self.wakeObserver;
         self.window = nil;
         self.screenObserver = nil;
+        self.sleepObserver = nil;
+        self.wakeObserver = nil;
     }
-    if (!win && !obs) return;
+    if (!win && !obs && !sleepObs && !wakeObs) return;
 
     void (^closeBlock)(void) = ^{
         if (obs) {
             [[NSNotificationCenter defaultCenter] removeObserver:obs];
         }
+        NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        if (sleepObs) [wsCenter removeObserver:sleepObs];
+        if (wakeObs) [wsCenter removeObserver:wakeObs];
         if (win) {
             win.contentView = nil;
             [win orderOut:nil];
@@ -741,30 +753,42 @@ static OSStatus babylonMechInvoke(AuthorizationMechanismRef inMechanism) {
         return invokeAdminAuth(m, kind == MechanismKind::SessionOwnerAuth);
     }
 
-    // 0. Optional dev cold-boot auto-login fast path (only when boot-arg autologin=1 + autoLoginUser + /etc/kcpassword)
+    // 0. Optional dev cold-boot auto-login fast path (only when boot-arg autologin=1 is present)
     {
-        std::string autoResp;
-        bool rpcOk = false;
-        for (int attempt = 0; attempt < 40; ++attempt) {
-            if (access(kDaemonSockPath, F_OK) == 0 &&
-                daemonRpc("{\"cmd\":\"try_boot_autologin\"}", autoResp)) {
-                rpcOk = true;
-                break;
+        bool devAutoLoginArg = false;
+        char bootArgs[2048] = {};
+        size_t blen = sizeof(bootArgs) - 1;
+        if (sysctlbyname("kern.bootargs", bootArgs, &blen, nullptr, 0) == 0) {
+            const char *p = strstr(bootArgs, "autologin=1");
+            if (p && (p == bootArgs || p[-1] == ' ' || p[-1] == '\t') &&
+                (p[11] == '\0' || p[11] == ' ' || p[11] == '\t')) {
+                devAutoLoginArg = true;
             }
-            usleep(100000);
         }
-        if (rpcOk) {
-            bool ok = false;
-            std::string user, pass;
-            (void)json_detail::findJsonBool(autoResp, "ok", ok);
-            (void)json_detail::findJsonString(autoResp, "username", user);
-            (void)json_detail::findJsonString(autoResp, "password", pass);
-            secureZeroString(autoResp);
-            if (ok && !user.empty() && !pass.empty()) {
-                completeUnlock(m, user, pass, "boot_autologin");
-                return noErr;
+        if (devAutoLoginArg) {
+            std::string autoResp;
+            bool rpcOk = false;
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                if (access(kDaemonSockPath, F_OK) == 0 &&
+                    daemonRpc("{\"cmd\":\"try_boot_autologin\"}", autoResp)) {
+                    rpcOk = true;
+                    break;
+                }
+                usleep(100000);
             }
-            secureZeroString(pass);
+            if (rpcOk) {
+                bool ok = false;
+                std::string user, pass;
+                (void)json_detail::findJsonBool(autoResp, "ok", ok);
+                (void)json_detail::findJsonString(autoResp, "username", user);
+                (void)json_detail::findJsonString(autoResp, "password", pass);
+                secureZeroString(autoResp);
+                if (ok && !user.empty() && !pass.empty()) {
+                    completeUnlock(m, user, pass, "boot_autologin");
+                    return noErr;
+                }
+                secureZeroString(pass);
+            }
         }
     }
 
@@ -962,13 +986,37 @@ static OSStatus babylonMechInvoke(AuthorizationMechanismRef inMechanism) {
             [w setFrame:f display:YES];
             w.contentView.frame = NSMakeRect(0, 0, f.size.width, f.size.height);
         }];
+        NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        holder.sleepObserver = [wsCenter addObserverForName:NSWorkspaceScreensDidSleepNotification
+                                                     object:nil
+                                                      queue:[NSOperationQueue mainQueue]
+                                                 usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (!m->completed.load()) {
+                stopFingerprintLoop(m, false);
+            }
+        }];
+        holder.wakeObserver = [wsCenter addObserverForName:NSWorkspaceScreensDidWakeNotification
+                                                    object:nil
+                                                     queue:[NSOperationQueue mainQueue]
+                                                usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (!m->completed.load() && m->fpConfiguredAvailable) {
+                startFingerprintLoop(m);
+            }
+        }];
         m->windowHolder = holder;
 
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];
         [win orderFrontRegardless];
 
-        if (m->fpConfiguredAvailable) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::string resp;
+            (void)daemonRpcWithTimeout("{\"cmd\":\"ui_shown\"}", resp, 2);
+        });
+
+        if (m->fpConfiguredAvailable && CGDisplayIsAsleep(CGMainDisplayID()) == 0) {
             startFingerprintLoop(m);
         }
 

@@ -7,6 +7,8 @@
 // SAFETY REDLINE: NEVER touches /Library/Preferences/com.apple.windowserver.displays.plist!
 
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #import <os/log.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -20,6 +22,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
@@ -38,6 +41,90 @@ namespace {
 std::mutex gStateMutex;
 std::mutex gFpMutex;
 std::condition_variable gFpCv;
+std::mutex gAuthDbCacheMutex;
+bool gAuthDbCacheValid = false;
+bool gCachedAuthDbEnabled = false;
+bool gCachedAdminFpEnabled = false;
+std::atomic<bool> gUnlockUiActive{false};
+std::atomic<uint64_t> gUnlockUiSeq{0};
+static constexpr const char *kBackdropCachePath = "/Library/Caches/org.unixnu.babylonunlock.backdrop.jpg";
+
+void getAuthDbFlagsCached(bool &outAuthDb, bool &outAdminFp, bool forceRefresh = false) {
+    {
+        std::lock_guard<std::mutex> lk(gAuthDbCacheMutex);
+        if (gAuthDbCacheValid && !forceRefresh) {
+            outAuthDb = gCachedAuthDbEnabled;
+            outAdminFp = gCachedAdminFpEnabled;
+            return;
+        }
+    }
+    const bool a = isAuthDbEnabled();
+    const bool f = isAdminFpEnabled();
+    {
+        std::lock_guard<std::mutex> lk(gAuthDbCacheMutex);
+        gCachedAuthDbEnabled = a;
+        gCachedAdminFpEnabled = f;
+        gAuthDbCacheValid = true;
+    }
+    outAuthDb = a;
+    outAdminFp = f;
+}
+
+void invalidateAuthDbCache() {
+    std::lock_guard<std::mutex> lk(gAuthDbCacheMutex);
+    gAuthDbCacheValid = false;
+}
+
+void prewarmBackdropCacheAsync() {
+    std::thread([] {
+        @autoreleasepool {
+            struct stat st = {};
+            if (stat(kBackdropCachePath, &st) == 0 && st.st_size > 4096) {
+                return;
+            }
+            NSArray<NSString *> *candidates = @[
+                @"/System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic",
+                @"/System/Library/Desktop Pictures/Sonoma.heic",
+                @"/System/Library/Desktop Pictures/Sequoia.heic",
+                @"/System/Library/Desktop Pictures/Mac Blue.heic",
+                @"/System/Library/Desktop Pictures/Radial Sky Blue.heic",
+            ];
+            for (NSString *path in candidates) {
+                NSURL *url = [NSURL fileURLWithPath:path];
+                CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+                if (!src) continue;
+                NSDictionary *opts = @{
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                    (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @1080,
+                };
+                CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+                CFRelease(src);
+                if (!cg) continue;
+                NSString *tmpPath = [NSString stringWithFormat:@"%s.tmp.%d", kBackdropCachePath, getpid()];
+                NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+                CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)tmpUrl, CFSTR("public.jpeg"), 1, NULL);
+                if (dst) {
+                    NSDictionary *dstOpts = @{
+                        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.82
+                    };
+                    CGImageDestinationAddImage(dst, cg, (__bridge CFDictionaryRef)dstOpts);
+                    bool ok = CGImageDestinationFinalize(dst);
+                    CFRelease(dst);
+                    if (ok) {
+                        chmod(tmpPath.UTF8String, 0644);
+                        rename(tmpPath.UTF8String, kBackdropCachePath);
+                        os_log(OS_LOG_DEFAULT, "[babylon-unlockd] prewarmed 1080px backdrop cache at %{public}s", kBackdropCachePath);
+                    } else {
+                        unlink(tmpPath.UTF8String);
+                    }
+                }
+                CGImageRelease(cg);
+                break;
+            }
+        }
+    }).detach();
+}
 struct ActiveFpState {
     pid_t pid       = -1;
     bool  cancelled = false;
@@ -128,10 +215,13 @@ std::string buildStatusJson() {
     const bool fpDbOk = isFpDbEnrolled() && fpOwnerMatchesUsername(targetUser) && verifySecureFpCli();
     const bool fpAvail = fpEn && fpDbOk && dec.allowed && !dec.forceNativePassword;
 
+    bool authDbEn = false, adminFpEn = false;
+    getAuthDbFlagsCached(authDbEn, adminFpEn, false);
+
     std::string resp = "{";
     resp += "\"ok\":true";
-    resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
-    resp += ",\"adminFpEnabled\":" + jsonBool(isAdminFpEnabled());
+    resp += ",\"authdbEnabled\":" + jsonBool(authDbEn);
+    resp += ",\"adminFpEnabled\":" + jsonBool(adminFpEn);
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
     resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
@@ -474,6 +564,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) {
             return errJson("unauthorized");
         }
+        gUnlockUiActive.store(false);
         uint32_t prev = gHidGuard.acquireDirectTouch();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
@@ -483,10 +574,25 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!peer.isSecurityAgentHelper && !peer.isRoot) {
             return errJson("unauthorized");
         }
+        gUnlockUiActive.store(false);
         cancelActiveFingerprint(true);
         uint32_t restored = gHidGuard.releaseDirectTouch();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] touch_release restoredMode=%u (pid=%d)", restored, peer.pid);
         return "{\"ok\":true,\"restoredMode\":" + std::to_string(restored) + "}";
+    }
+
+    if (cmd == "ui_shown") {
+        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
+            return errJson("unauthorized");
+        }
+        gUnlockUiActive.store(true);
+        uint64_t seq = gUnlockUiSeq.fetch_add(1) + 1;
+        return "{\"ok\":true,\"uiSeq\":" + std::to_string(seq) + "}";
+    }
+
+    if (cmd == "ui_state") {
+        return "{\"ok\":true,\"uiActive\":" + jsonBool(gUnlockUiActive.load()) +
+               ",\"uiSeq\":" + std::to_string(gUnlockUiSeq.load()) + "}";
     }
 
     if (cmd == "verify_pin" || cmd == "verify_pattern") {
@@ -722,6 +828,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 if (isAdminFpEnabled()) {
                     std::string adminErr;
                     (void)disableAdminFpAuthDb(adminErr);
+                    invalidateAuthDbCache();
                 }
             }
         }
@@ -775,6 +882,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         std::string err;
         if (!enableAuthDb(err)) return errJson("enable_authdb_failed", err);
+        invalidateAuthDbCache();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] enable_authdb OK");
         return buildStatusJson();
     }
@@ -787,6 +895,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         std::string err;
         if (!disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
+        invalidateAuthDbCache();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] disable_authdb OK (autoLogin=%d)", (int)reAuto);
         return buildStatusJson();
     }
@@ -920,6 +1029,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!enableAdminFpAuthDb(err)) {
             return errJson("enable_admin_fp_failed", err);
         }
+        invalidateAuthDbCache();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] enable_admin_fp OK (23 admin AuthorizationDB rights + 2 custom rules enabled)");
         return buildStatusJson();
     }
@@ -933,6 +1043,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!disableAdminFpAuthDb(err)) {
             return errJson("disable_admin_fp_failed", err);
         }
+        invalidateAuthDbCache();
         os_log(OS_LOG_DEFAULT, "[babylon-unlockd] disable_admin_fp OK (23 admin AuthorizationDB rights restored + custom rules removed)");
         return buildStatusJson();
     }
@@ -1021,6 +1132,13 @@ int main() {
     }
 
     os_log(OS_LOG_DEFAULT, "[babylon-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
+
+    // Warm AuthDB cache and 1080px JPEG backdrop cache in background so lockscreen UI has 0 ms stall.
+    std::thread([] {
+        bool a = false, f = false;
+        getAuthDbFlagsCached(a, f, true);
+    }).detach();
+    prewarmBackdropCacheAsync();
 
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);

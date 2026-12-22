@@ -50,7 +50,7 @@ xcrun clang++ -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror \
   -I"$SCRIPT_DIR" -I"$SCRIPT_DIR/Headers" \
   "$SCRIPT_DIR/babylon-unlockd.mm" \
-  -framework Foundation -framework OpenDirectory -framework Security -framework IOKit \
+  -framework Foundation -framework CoreGraphics -framework ImageIO -framework OpenDirectory -framework Security -framework IOKit \
   -o "$OUT_DIR/babylon-unlockd"
 
 echo "==> [2/4] Compiling BabylonUnlockPlugin (ObjC++ mechanism + Liquid Glass 3x3 Pattern/PIN SwiftUI)..."

@@ -832,7 +832,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDUnlockDaemonClient.noteScreensDidWake(source: "screens_did_wake") { [weak self] in
                 self?.panelController?.hide()
-                self?.kbdController?.hide(animated: false, manual: false)
+                if self?.kbdController?.isVisible == true {
+                    self?.kbdController?.hide(animated: false, manual: false)
+                }
             }
         }
         didWakeObserver = wsCenter.addObserver(
@@ -842,7 +844,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             OPDUnlockDaemonClient.noteScreensDidWake(source: "did_wake") { [weak self] in
                 self?.panelController?.hide()
-                self?.kbdController?.hide(animated: false, manual: false)
+                if self?.kbdController?.isVisible == true {
+                    self?.kbdController?.hide(animated: false, manual: false)
+                }
             }
         }
         // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen

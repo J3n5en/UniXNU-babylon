@@ -82,6 +82,10 @@ final class BabylonFpUiBridge: ObservableObject {
 }
 
 private func loadLockscreenBackdrop() -> NSImage? {
+    let cachedPath = "/Library/Caches/org.unixnu.babylonunlock.backdrop.jpg"
+    if let img = NSImage(contentsOfFile: cachedPath) {
+        return img
+    }
     let candidates = [
         "/System/Library/Desktop Pictures/.wallpapers/Sonoma Horizon/Sonoma Horizon.heic",
         "/System/Library/Desktop Pictures/Sonoma.heic",
@@ -95,7 +99,7 @@ private func loadLockscreenBackdrop() -> NSImage? {
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2160,
+            kCGImageSourceThumbnailMaxPixelSize: 1080,
         ]
         if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
             return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -278,7 +282,7 @@ struct BabylonUnlockRootView: View {
     let onSetFpListening: (Bool) -> Void
     @ObservedObject var fpBridge: BabylonFpUiBridge
 
-    @State private var backdrop: NSImage? = loadLockscreenBackdrop()
+    @State private var backdrop: NSImage? = nil
     @State private var now: Date = Date()
     @State private var status: BabylonUnlockStatusModel
     @State private var mode: BabylonUnlockMode
@@ -519,6 +523,18 @@ struct BabylonUnlockRootView: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
+        .onAppear {
+            if backdrop == nil {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let img = loadLockscreenBackdrop()
+                    if let img {
+                        DispatchQueue.main.async {
+                            backdrop = img
+                        }
+                    }
+                }
+            }
+        }
         .onReceive(clockTimer) { t in
             now = t
             if cooldownSec > 0 {

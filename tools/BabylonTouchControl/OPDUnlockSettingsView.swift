@@ -214,7 +214,7 @@ final class OPDUnlockDaemonClient {
                 pendingSwitchOnWake = true
             }
             if source == "screens_did_wake" {
-                wakeSettleDeadline = max(wakeSettleDeadline, now + 0.45)
+                wakeSettleDeadline = max(wakeSettleDeadline, now + 0.20)
             }
             cacheLock.unlock()
             return
@@ -230,7 +230,7 @@ final class OPDUnlockDaemonClient {
             wakePollScheduled = false
         }
         wakeStartTime = now
-        wakeSettleDeadline = now + 0.85
+        wakeSettleDeadline = now + 0.20
         veilClearSince = 0
         cacheLock.unlock()
 
@@ -239,13 +239,13 @@ final class OPDUnlockDaemonClient {
         fflush(stdout)
 
         guard shouldSchedule else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(30)) {
             performDeferredWakeSwitch(expectedGen: gen)
         }
     }
 
-    private static let kWakeVeilPollIntervalMs = 50
-    private static let kWakeVeilSettleMarginSec: CFTimeInterval = 0.30
+    private static let kWakeVeilPollIntervalMs = 30
+    private static let kWakeVeilSettleMarginSec: CFTimeInterval = 0.15
     private static let kWakeVeilMaxWaitSec: CFTimeInterval = 5.0
 
     @MainActor
@@ -375,6 +375,7 @@ final class OPDUnlockDaemonClient {
         let wasPending = pendingSwitchOnWake
         switchedForCurrentLock = false
         pendingSwitchOnWake = false
+        displayAsleep = false
         wakeSettleDeadline = 0
         wakeStartTime = 0
         veilClearSince = 0
