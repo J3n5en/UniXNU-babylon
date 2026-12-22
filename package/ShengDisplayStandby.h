@@ -55,9 +55,11 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_INTF_LINE_COUNT      0x0b0u
 #define SHENG_DISP_INTF_STATUS          0x26cu
 #define SHENG_DISP_INTF_STATUS_ACTIVE   0x00000001u
+#define SHENG_DISP_INTF_TEAR_CHECK      0x284u
 
-// SM8550 MDSS / DPU 9.0 INTF_1 VSYNC interrupt (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10,
-// dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18, dpu_9_0_sm8550.h INTF_1 intr_vsync bit 27).
+// SM8550 MDSS / DPU 9.0 INTF_1 & INTF_2 VSYNC / TEAR interrupts (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10,
+// dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18, dpu_9_0_sm8550.h INTF_1/2 intr_vsync bits 27/29,
+// dpu_hw_interrupts.c MDP_INTF_REV_7xxx_TEAR_OFF(1/2) = 0x35800/0x36800, intr_tear_rd_ptr bit 2).
 #define SHENG_DISP_MDSS_GIC_INTID       (32u + 83u)
 #define SHENG_DISP_MDSS_HW_INTR_STATUS  0x010u
 #define SHENG_DISP_MDSS_INTR_MDP        (1u << 0)
@@ -65,6 +67,14 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_MDP_INTR_STATUS      0x014u
 #define SHENG_DISP_MDP_INTR_CLEAR       0x018u
 #define SHENG_DISP_MDP_IRQ_INTF1_VSYNC  (1u << 27)
+#define SHENG_DISP_MDP_IRQ_INTF2_VSYNC  (1u << 29)
+#define SHENG_DISP_MDP_INTF1_TEAR_EN     0x35800u
+#define SHENG_DISP_MDP_INTF1_TEAR_STATUS 0x35804u
+#define SHENG_DISP_MDP_INTF1_TEAR_CLEAR  0x35808u
+#define SHENG_DISP_MDP_INTF2_TEAR_EN     0x36800u
+#define SHENG_DISP_MDP_INTF2_TEAR_STATUS 0x36804u
+#define SHENG_DISP_MDP_INTF2_TEAR_CLEAR  0x36808u
+#define SHENG_DISP_MDP_TEAR_IRQ_RD_PTR   (1u << 2)
 
 // SM8550 MDSS SMMU identity-mapped 32-bit DMA range (NativeUfs.cpp bank 3 l1[2..3]).
 #define SHENG_DISP_DMA_IOVA_MIN         UINT64_C(0x80000000)
@@ -463,6 +473,9 @@ void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
 void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
+int sheng_dpu_vblank_register_idx(unsigned idx, void (*cb)(void *), void *ctx) __attribute__((weak_import));
+void sheng_dpu_vblank_arm_idx(unsigned idx, bool enable) __attribute__((weak_import));
+uint64_t sheng_dpu_vblank_last_abs_idx(unsigned idx) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

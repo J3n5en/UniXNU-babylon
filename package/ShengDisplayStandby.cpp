@@ -72,14 +72,19 @@ struct StandbyState {
 
     // Hardware DPU VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
     bool vblankEnabled;
-    volatile uint32_t vblankWanted;
+    bool vblankCmdMode;
+    uint32_t vblankEnOff[2];
+    uint32_t vblankStOff[2];
+    uint32_t vblankClrOff[2];
+    uint32_t vblankBit[2];
+    volatile uint32_t vblankWanted[2];
     volatile uint32_t vblankSuspended;
     volatile uint32_t vblankFaulted;
     volatile uint32_t vblankSpurious;
-    volatile uint64_t vblankIrqs;
-    volatile uint64_t lastVblankAbs;
-    void (*volatile vblankCb)(void *);
-    void *volatile vblankCtx;
+    volatile uint64_t vblankIrqs[2];
+    volatile uint64_t lastVblankAbs[2];
+    void (*volatile vblankCb[2])(void *);
+    void *volatile vblankCtx[2];
 
     sheng_disp_standby_audit audit;
     sheng_disp_standby_audit cachedRow;
@@ -219,11 +224,13 @@ void sampleAuditLocked(StandbyState *st) {
         }
     }
     a.vblank_enabled = st->vblankEnabled ? 1u : 0u;
-    a.vblank_armed = __atomic_load_n(&st->vblankWanted, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_armed = (__atomic_load_n(&st->vblankWanted[0], __ATOMIC_RELAXED) ||
+                      __atomic_load_n(&st->vblankWanted[1], __ATOMIC_RELAXED)) ? 1u : 0u;
     a.vblank_suspended = __atomic_load_n(&st->vblankSuspended, __ATOMIC_RELAXED) ? 1u : 0u;
     a.vblank_faulted = __atomic_load_n(&st->vblankFaulted, __ATOMIC_RELAXED) ? 1u : 0u;
     a.vblank_spurious = __atomic_load_n(&st->vblankSpurious, __ATOMIC_RELAXED);
-    a.vblank_irqs = __atomic_load_n(&st->vblankIrqs, __ATOMIC_RELAXED);
+    a.vblank_irqs = __atomic_load_n(&st->vblankIrqs[0], __ATOMIC_RELAXED) +
+                    __atomic_load_n(&st->vblankIrqs[1], __ATOMIC_RELAXED);
     ++a.samples;
     if (a.stage == 1) a.stage = 2;
 }
@@ -420,6 +427,16 @@ bool ungateDispCcClocks(StandbyState *st) {
     return allOk;
 }
 
+void vblankDisableAllHw(StandbyState *st) {
+    if (!st || !st->mdp.va) return;
+    for (unsigned ch = 0; ch < 2u; ++ch) {
+        if (!st->vblankBit[ch]) continue;
+        const uint32_t cur = rd32(st->mdp.va, st->vblankEnOff[ch]);
+        wr32(st->mdp.va, st->vblankEnOff[ch], cur & ~st->vblankBit[ch]);
+        wr32(st->mdp.va, st->vblankClrOff[ch], st->vblankBit[ch]);
+    }
+}
+
 void mdssVblankIrq(void *ctx) {
     StandbyState *st = static_cast<StandbyState *>(ctx);
     if (!st || !st->mdss.va || !st->mdp.va) return;
@@ -431,36 +448,41 @@ void mdssVblankIrq(void *ctx) {
     if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
         if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
             __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
-            wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
-                 rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+            vblankDisableAllHw(st);
         }
         return;
     }
-    const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
-    if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
-        __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
-        void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
-        void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
-        if (cb) cb(cbCtx);
-    } else if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+    bool handled = false;
+    for (unsigned ch = 0; ch < 2u; ++ch) {
+        const uint32_t bit = st->vblankBit[ch];
+        if (!bit) continue;
+        const uint32_t stVal = rd32(st->mdp.va, st->vblankStOff[ch]);
+        if ((stVal & bit) != 0u) {
+            wr32(st->mdp.va, st->vblankClrOff[ch], bit);
+            __atomic_store_n(&st->lastVblankAbs[ch], mach_absolute_time(), __ATOMIC_RELEASE);
+            __atomic_fetch_add(&st->vblankIrqs[ch], 1ull, __ATOMIC_RELAXED);
+            void (*cb)(void *) = __atomic_load_n(&st->vblankCb[ch], __ATOMIC_ACQUIRE);
+            void *cbCtx = __atomic_load_n(&st->vblankCtx[ch], __ATOMIC_ACQUIRE);
+            if (cb) cb(cbCtx);
+            handled = true;
+        }
+    }
+    if (!handled && __atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
         __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
-             rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        vblankDisableAllHw(st);
     }
 }
 
-void vblankApplyHw(StandbyState *st, bool enable) {
-    if (!st || !st->vblankEnabled || !st->mdp.va) return;
+void vblankApplyHw(StandbyState *st, unsigned ch, bool enable) {
+    if (!st || !st->vblankEnabled || !st->mdp.va || ch >= 2u || !st->vblankBit[ch]) return;
     if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
-    const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+    const uint32_t cur = rd32(st->mdp.va, st->vblankEnOff[ch]);
     if (enable) {
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur | SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, st->vblankClrOff[ch], st->vblankBit[ch]);
+        wr32(st->mdp.va, st->vblankEnOff[ch], cur | st->vblankBit[ch]);
     } else {
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, st->vblankEnOff[ch], cur & ~st->vblankBit[ch]);
+        wr32(st->mdp.va, st->vblankClrOff[ch], st->vblankBit[ch]);
     }
 }
 
@@ -468,15 +490,19 @@ void vblankSuspend(StandbyState *st) {
     if (!st || !st->vblankEnabled) return;
     __atomic_store_n(&st->vblankSuspended, 1u, __ATOMIC_RELEASE);
     if (!st->clocksGated && st->mdp.va) {
-        vblankApplyHw(st, false);
+        vblankDisableAllHw(st);
     }
 }
 
 void vblankResume(StandbyState *st) {
     if (!st || !st->vblankEnabled) return;
     __atomic_store_n(&st->vblankSuspended, 0u, __ATOMIC_RELEASE);
-    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
-        vblankApplyHw(st, true);
+    if (!st->clocksGated && st->mdp.va) {
+        for (unsigned ch = 0; ch < 2u; ++ch) {
+            if (__atomic_load_n(&st->vblankWanted[ch], __ATOMIC_ACQUIRE) != 0u) {
+                vblankApplyHw(st, ch, true);
+            }
+        }
     }
 }
 
@@ -828,34 +854,57 @@ extern "C" void sheng_display_standby_probe(void) {
     st->active = true;
     IOLockUnlock(st->lock);
 
-    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread whenever disp-standby >= 1
-    // so runtime sysctl kern.unixnu_disp_standby can switch 1 <-> 2 <-> 3 cleanly if DMA succeeded.
-    if (allocateDmaBuffer(st)) {
-        thread_t thread = nullptr;
-        if (kernel_thread_start(standbyWorkerThread, st, &thread) == KERN_SUCCESS) {
-            thread_deallocate(thread);
-            st->workerStarted = true;
-            st->audit.stage = 3;
-        } else {
+    // Allocate 32-bit identity-mapped CMD DMA buffer and worker thread ONLY when disp-standby >= 1
+    // (dpu-vblank=1 alone on CMD-mode OLED devices like babylon must never touch LCD standby paths).
+    if (mode > 0u) {
+        if (allocateDmaBuffer(st)) {
+            thread_t thread = nullptr;
+            if (kernel_thread_start(standbyWorkerThread, st, &thread) == KERN_SUCCESS) {
+                thread_deallocate(thread);
+                st->workerStarted = true;
+                st->audit.stage = 3;
+            } else {
+                st->mode = SHENG_DISP_MODE_AUDIT;
+                st->audit.last_err = -6;
+            }
+        } else if (mode >= SHENG_DISP_MODE_SOFT) {
+            // Safe fallback: stay read-only audit if no 32-bit low-bank DMA page is available.
             st->mode = SHENG_DISP_MODE_AUDIT;
-            st->audit.last_err = -6;
+            st->audit.last_err = -5;
+            IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
         }
-    } else if (mode >= SHENG_DISP_MODE_SOFT) {
-        // Safe fallback: stay read-only audit if no 32-bit low-bank DMA page is available.
-        st->mode = SHENG_DISP_MODE_AUDIT;
-        st->audit.last_err = -5;
-        IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
     }
 
     if (vblankEn != 0u && &armcpu_spi_attach && st->mdss.va && st->mdp.va) {
-        // Mask and clear INTF_1 VSYNC before attaching GIC SPI 83 so no IRQ fires until armed.
-        const uint32_t curEn = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, curEn & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
-        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        // Auto-detect Video-mode (INTF_1 TIMING_EN bit 0 == 1) vs Command-mode OLED (TIMING_EN == 0, TEAR RD_PTR).
+        const uint32_t intf1TimingEn = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN);
+        const bool cmdMode = (intf1TimingEn & 1u) == 0u;
+        st->vblankCmdMode = cmdMode;
+        if (cmdMode) {
+            st->vblankEnOff[0]  = SHENG_DISP_MDP_INTF1_TEAR_EN;
+            st->vblankStOff[0]  = SHENG_DISP_MDP_INTF1_TEAR_STATUS;
+            st->vblankClrOff[0] = SHENG_DISP_MDP_INTF1_TEAR_CLEAR;
+            st->vblankBit[0]    = SHENG_DISP_MDP_TEAR_IRQ_RD_PTR;
+            st->vblankEnOff[1]  = SHENG_DISP_MDP_INTF2_TEAR_EN;
+            st->vblankStOff[1]  = SHENG_DISP_MDP_INTF2_TEAR_STATUS;
+            st->vblankClrOff[1] = SHENG_DISP_MDP_INTF2_TEAR_CLEAR;
+            st->vblankBit[1]    = SHENG_DISP_MDP_TEAR_IRQ_RD_PTR;
+        } else {
+            st->vblankEnOff[0]  = SHENG_DISP_MDP_INTR_EN;
+            st->vblankStOff[0]  = SHENG_DISP_MDP_INTR_STATUS;
+            st->vblankClrOff[0] = SHENG_DISP_MDP_INTR_CLEAR;
+            st->vblankBit[0]    = SHENG_DISP_MDP_IRQ_INTF1_VSYNC;
+            st->vblankEnOff[1]  = SHENG_DISP_MDP_INTR_EN;
+            st->vblankStOff[1]  = SHENG_DISP_MDP_INTR_STATUS;
+            st->vblankClrOff[1] = SHENG_DISP_MDP_INTR_CLEAR;
+            st->vblankBit[1]    = SHENG_DISP_MDP_IRQ_INTF2_VSYNC;
+        }
+        vblankDisableAllHw(st);
         if (armcpu_spi_attach(SHENG_DISP_MDSS_GIC_INTID, false, mdssVblankIrq, st, nullptr, nullptr) == 0) {
             st->vblankEnabled = true;
             st->audit.vblank_enabled = 1u;
-            IOLog("sheng disp vblank: attached GIC SPI %u (INTF_1 VSYNC)\n", SHENG_DISP_MDSS_GIC_INTID);
+            IOLog("sheng disp vblank: attached GIC SPI %u (%s INTF_1+INTF_2)\n",
+                  SHENG_DISP_MDSS_GIC_INTID, cmdMode ? "CMD TEAR_RD_PTR" : "VID VSYNC");
         }
     }
 
@@ -951,28 +1000,40 @@ extern "C" void sheng_display_standby_wake_async(void) {
     IOLockUnlock(st->lock);
 }
 
-extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+extern "C" int sheng_dpu_vblank_register_idx(unsigned idx, void (*cb)(void *), void *ctx) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->vblankEnabled) return -1;
-    __atomic_store_n(&st->vblankCtx, ctx, __ATOMIC_RELEASE);
-    __atomic_store_n(&st->vblankCb, cb, __ATOMIC_RELEASE);
+    if (!st || !st->vblankEnabled || idx >= 2u || !st->vblankBit[idx]) return -1;
+    __atomic_store_n(&st->vblankCtx[idx], ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->vblankCb[idx], cb, __ATOMIC_RELEASE);
     return 0;
 }
 
-extern "C" void sheng_dpu_vblank_arm(bool enable) {
+extern "C" void sheng_dpu_vblank_arm_idx(unsigned idx, bool enable) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->vblankEnabled) return;
+    if (!st || !st->vblankEnabled || idx >= 2u) return;
     const uint32_t want = enable ? 1u : 0u;
-    const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
+    const uint32_t prev = __atomic_exchange_n(&st->vblankWanted[idx], want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
     if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
-        vblankApplyHw(st, enable);
+        vblankApplyHw(st, idx, enable);
     }
 }
 
-extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+extern "C" uint64_t sheng_dpu_vblank_last_abs_idx(unsigned idx) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    return st ? __atomic_load_n(&st->lastVblankAbs, __ATOMIC_ACQUIRE) : 0ull;
+    return (st && idx < 2u) ? __atomic_load_n(&st->lastVblankAbs[idx], __ATOMIC_ACQUIRE) : 0ull;
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    return sheng_dpu_vblank_register_idx(0u, cb, ctx);
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    sheng_dpu_vblank_arm_idx(0u, enable);
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    return sheng_dpu_vblank_last_abs_idx(0u);
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

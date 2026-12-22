@@ -85,11 +85,12 @@ final class OPDTelemetryStore: ObservableObject {
     }
     var vsyncSupported: Bool { vsyncHz == 60 || vsyncHz == 120 }
 
-    // Wave 2B Sensors: ALS auto-brightness & Foldable hinge auto-fold
+    // Wave 2B Sensors: Native CoreBrightness auto-brightness & Foldable hinge auto-fold
+    private var syncingNativeAutoBrightness: Bool = false
     @Published var autoBrightnessEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(autoBrightnessEnabled, forKey: Self.prefKeyAutoBrightness)
-            bridge.notifyAlsDisplayChanged()
+            guard !syncingNativeAutoBrightness else { return }
+            _ = bridge.setNativeAutoBrightnessEnabled(autoBrightnessEnabled)
             reconcileAlsTimer()
         }
     }
@@ -300,7 +301,12 @@ final class OPDTelemetryStore: ObservableObject {
         } else {
             self.auto60HzInLowPower = true
         }
-        self.autoBrightnessEnabled = ud.bool(forKey: Self.prefKeyAutoBrightness)
+        var nativeAlsOn: ObjCBool = false
+        if bridge.readNativeAutoBrightnessEnabled(&nativeAlsOn) {
+            self.autoBrightnessEnabled = nativeAlsOn.boolValue
+        } else {
+            self.autoBrightnessEnabled = false
+        }
         if ud.object(forKey: Self.prefKeyAlsBias) != nil {
             self.userBrightnessBias = min(max(ud.double(forKey: Self.prefKeyAlsBias), -0.35), 0.35)
         }
@@ -449,6 +455,13 @@ final class OPDTelemetryStore: ObservableObject {
         if liveFeed.alsSupported != alsSup { liveFeed.alsSupported = alsSup }
         if liveFeed.alsValid != alsV.boolValue { liveFeed.alsValid = alsV.boolValue }
         if liveFeed.alsLux != Int(luxVal) { liveFeed.alsLux = Int(luxVal) }
+
+        var nativeAlsOn: ObjCBool = false
+        if bridge.readNativeAutoBrightnessEnabled(&nativeAlsOn) && autoBrightnessEnabled != nativeAlsOn.boolValue {
+            syncingNativeAutoBrightness = true
+            autoBrightnessEnabled = nativeAlsOn.boolValue
+            syncingNativeAutoBrightness = false
+        }
 
         var hV: ObjCBool = false
         var hDeg: Int32 = -1
@@ -864,20 +877,10 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     private func restorePersistedBrightnessOnLaunch() {
+        // When macOS native CoreBrightness auto-brightness is active, let corebrightnessd own display brightness.
+        guard !autoBrightnessEnabled else { return }
         let target = lastPersistedBrightness
-        bridge.configureAlsBias(userBrightnessBias, startupMaxBrightness: Double(target), startupGraceSec: 15.0)
         _ = bridge.setDisplayBrightness(target)
-        bridge.notifyAlsDisplayChanged()
-        // Guard against corebrightnessd overwriting brightness with LmidProduct (~75%) ~1s after login
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self, !self.screenAsleep else { return }
-            var cur: Float = 0.0
-            guard self.bridge.readDisplayBrightness(&cur) else { return }
-            if cur > target + 0.12 {
-                _ = self.bridge.setDisplayBrightness(target)
-            }
-            self.bridge.notifyAlsDisplayChanged()
-        }
     }
 
     private func reconcileAlsTimer() {
@@ -887,6 +890,7 @@ final class OPDTelemetryStore: ObservableObject {
         brightnessSaveTimer = nil
         guard !screenAsleep else { return }
 
+        // Native CoreBrightness handles auto-brightness via BabylonAlsService; never run a competing software loop.
         if !autoBrightnessEnabled {
             // Ultra-light 15s passive saver (no @Published writes, ~0.00% CPU) so manual brightness survives abrupt reboot
             brightnessSaveTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
@@ -895,35 +899,7 @@ final class OPDTelemetryStore: ObservableObject {
                 }
             }
             brightnessSaveTimer?.tolerance = 5.0
-            return
         }
-
-        var v: ObjCBool = false
-        var lux: Int32 = -1
-        let sup = bridge.readAlsValid(&v, lux: &lux)
-        if isAnyUIVisible {
-            if liveFeed.alsSupported != sup { liveFeed.alsSupported = sup }
-            if liveFeed.alsValid != v.boolValue { liveFeed.alsValid = v.boolValue }
-            if liveFeed.alsLux != Int(lux) { liveFeed.alsLux = Int(lux) }
-        }
-        guard sup else {
-            brightnessSaveTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.snapshotCurrentBrightnessIfChanged()
-                }
-            }
-            brightnessSaveTimer?.tolerance = 5.0
-            return
-        }
-        if v.boolValue {
-            applyAutoBrightnessTick(lux: Int(lux))
-        }
-        alsTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollAlsAndAdjustBrightness()
-            }
-        }
-        alsTimer?.tolerance = 0.5
     }
 
     private func pollAlsAndAdjustBrightness() {

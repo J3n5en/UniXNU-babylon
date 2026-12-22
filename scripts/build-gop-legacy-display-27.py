@@ -1059,6 +1059,10 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, KITS / 'AksDiagExport.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybag.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreCrypto.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStorePasscodePolicy.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]

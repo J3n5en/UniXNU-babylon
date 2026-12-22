@@ -98,6 +98,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)readHingeValid:(nullable BOOL *)outValid angleDeg:(nullable int32_t *)outDeg closed:(nullable BOOL *)outClosed;
 - (BOOL)readDisplayBrightness:(float *)outBrightness;
 - (BOOL)setDisplayBrightness:(float)brightness;
+- (BOOL)readNativeAutoBrightnessEnabled:(nullable BOOL *)outEnabled;
+- (BOOL)setNativeAutoBrightnessEnabled:(BOOL)enabled;
 - (void)configureAlsBias:(double)bias startupMaxBrightness:(double)maxB startupGraceSec:(double)graceSec;
 - (void)notifyAlsDisplayChanged;
 - (void)resetAlsBias;

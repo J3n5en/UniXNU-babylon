@@ -504,19 +504,13 @@ struct OPDDisplaySensorsSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Toggle("屏下光感自动亮度（EMA 平滑 + 滞回防抖）", isOn: $telemetry.autoBrightnessEnabled)
+                Toggle("自动调节亮度（联动系统原生 CoreBrightness）", isOn: $telemetry.autoBrightnessEnabled)
                 HStack {
                     Text("当前环境光照度")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     OPDAlsLiveValueView(live: telemetry.liveFeed)
-                    if abs(telemetry.userBrightnessBias) > 0.01 {
-                        Button("重置偏置") {
-                            telemetry.resetAlsBias()
-                        }
-                        .controlSize(.mini)
-                    }
                 }
             }
 

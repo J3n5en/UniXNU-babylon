@@ -60,6 +60,8 @@ static BOOL readSysctlIntExact(const char *name, int32_t *outVal) {
 
 typedef int (*DSGetBrightnessFn)(CGDirectDisplayID display, float *brightness);
 typedef int (*DSSetBrightnessFn)(CGDirectDisplayID display, float brightness);
+typedef int (*DSGetAlsCompFn)(CGDirectDisplayID display, bool *enabled);
+typedef int (*DSSetAlsCompFn)(CGDirectDisplayID display, bool enabled);
 typedef CGError (*CGSConfigureDisplayEnabledFn)(CGDisplayConfigRef cfg, CGDirectDisplayID display, bool enabled);
 
 static CGError callConfigureDisplayEnabled(CGDisplayConfigRef cfg, CGDirectDisplayID display, bool enabled) {
@@ -178,19 +180,28 @@ static CGError setBabylonDisplayEnabledSolo(CGDirectDisplayID d, bool enabled) {
     return CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
 }
 
-static void resolveDisplayServicesBrightness(DSGetBrightnessFn *outGet, DSSetBrightnessFn *outSet) {
+static void resolveDisplayServicesBrightness(DSGetBrightnessFn *outGet,
+                                             DSSetBrightnessFn *outSet,
+                                             DSGetAlsCompFn *outGetAls = NULL,
+                                             DSSetAlsCompFn *outSetAls = NULL) {
     static DSGetBrightnessFn sGet = NULL;
     static DSSetBrightnessFn sSet = NULL;
+    static DSGetAlsCompFn sGetAls = NULL;
+    static DSSetAlsCompFn sSetAls = NULL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         void *h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
         if (h) {
             sGet = (DSGetBrightnessFn)dlsym(h, "DisplayServicesGetBrightness");
             sSet = (DSSetBrightnessFn)dlsym(h, "DisplayServicesSetBrightness");
+            sGetAls = (DSGetAlsCompFn)dlsym(h, "DisplayServicesAmbientLightCompensationEnabled");
+            sSetAls = (DSSetAlsCompFn)dlsym(h, "DisplayServicesEnableAmbientLightCompensation");
         }
     });
     if (outGet) *outGet = sGet;
     if (outSet) *outSet = sSet;
+    if (outGetAls) *outGetAls = sGetAls;
+    if (outSetAls) *outSetAls = sSetAls;
 }
 
 static NSString *readSysctlString(const char *name) {
@@ -1218,6 +1229,34 @@ static BOOL setDisplayRefreshRateForSession(int32_t targetHz) {
     if (!setFn) return NO;
     float clamped = fminf(fmaxf(brightness, 0.05f), 1.0f);
     return setFn(CGMainDisplayID(), clamped) == 0;
+}
+
+- (BOOL)readNativeAutoBrightnessEnabled:(nullable BOOL *)outEnabled {
+    DSGetAlsCompFn getAls = NULL;
+    resolveDisplayServicesBrightness(NULL, NULL, &getAls, NULL);
+    if (!getAls) return NO;
+    bool en = false;
+    if (getAls(CGMainDisplayID(), &en) != 0) return NO;
+    if (outEnabled) *outEnabled = en ? YES : NO;
+    return YES;
+}
+
+- (BOOL)setNativeAutoBrightnessEnabled:(BOOL)enabled {
+    DSSetAlsCompFn setAls = NULL;
+    resolveDisplayServicesBrightness(NULL, NULL, NULL, &setAls);
+    if (!setAls) return NO;
+    CGDirectDisplayID displays[8];
+    uint32_t count = 0;
+    BOOL anyOk = NO;
+    if (CGGetOnlineDisplayList(8, displays, &count) == kCGErrorSuccess && count > 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (setAls(displays[i], enabled ? true : false) == 0) anyOk = YES;
+        }
+    }
+    if (!anyOk) {
+        anyOk = (setAls(CGMainDisplayID(), enabled ? true : false) == 0);
+    }
+    return anyOk;
 }
 
 - (void)configureAlsBias:(double)bias startupMaxBrightness:(double)maxB startupGraceSec:(double)graceSec {

@@ -12,6 +12,7 @@
 //   - Gated off by default in HidInputProbe.cpp unless boot-arg `babylon-truetone=1` is set.
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 // Suppress IOHIDEvent.h (which pulls in private IOHIDSystem IOHIDEventTypes.h);
@@ -87,6 +88,8 @@ static const AlsNumProp kAlsInitNumProps[] __attribute__((section("__DATA_CONST,
     { "Orientation",                 1u },
     { "Placement",                   1u },
     { "ALSSensorType",               7u },
+    { "CurrentLux",                  0u },
+    { "LocationID",                  5u },
     { "ReportInterval",              kDefaultReportUs },
     { "ALSFastIntegrationTime",      100000u },
     { "ALSSuperFastIntegrationTime", 99000u },
@@ -94,6 +97,39 @@ static const AlsNumProp kAlsInitNumProps[] __attribute__((section("__DATA_CONST,
     { "VendorID",                    0u },
     { "ProductID",                   0u },
 };
+
+// Matches NativeLegacyDisplay::containerID(u, false) so macOS CoreBrightness pairs
+// this built-in ALS with the built-in display and enables the Auto-Brightness toggle.
+static void formatBuiltinDisplayContainerUuid(uint64_t seed, char out[37]) {
+    static const char label[] __attribute__((section("__DATA_CONST,__const"))) = "builtin-display-container";
+    static const char hex[] __attribute__((section("__DATA_CONST,__const"))) = "0123456789ABCDEF";
+    uint8_t u[16];
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned i = 0; i < 8u; ++i) {
+        h = (h ^ ((seed >> (8u * i)) & 0xffu)) * 0x100000001b3ull;
+    }
+    for (unsigned half = 0; half < 2u; ++half) {
+        for (unsigned k = 0; label[k]; ++k) {
+            h = (h ^ static_cast<uint8_t>(label[k])) * 0x100000001b3ull;
+        }
+        h = (h ^ static_cast<uint64_t>(half)) * 0x100000001b3ull;
+        for (unsigned i = 0; i < 8u; ++i) {
+            u[half * 8u + i] = static_cast<uint8_t>(h >> (8u * i));
+        }
+    }
+    u[6] = static_cast<uint8_t>((u[6] & 0x0fu) | 0x50u);
+    u[8] = static_cast<uint8_t>((u[8] & 0x3fu) | 0x80u);
+    static const uint8_t dashAfter[16] __attribute__((section("__DATA_CONST,__const"))) = {
+        0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0
+    };
+    unsigned p = 0u;
+    for (unsigned i = 0; i < 16u; ++i) {
+        out[p++] = hex[(u[i] >> 4) & 0xfu];
+        out[p++] = hex[u[i] & 0xfu];
+        if (dashAfter[i]) out[p++] = '-';
+    }
+    out[p] = '\0';
+}
 
 // Build an IOHIDEvent of type AmbientLightSensor (12) carrying CIE XYZ + CCT + Lux
 // at the verified 26C5035r IOHIDAmbientLightSensorEventData offsets (+0x25..+0x48),
@@ -162,8 +198,10 @@ public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+    IOReturn setSystemProperties(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
     IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = nullptr,
                           IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
+    IOHIDEvent *copyMatchingEvent(OSDictionary *matching) APPLE_KEXT_OVERRIDE;
 
 protected:
     bool handleStart(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -175,6 +213,7 @@ protected:
     OSString *getTransport() APPLE_KEXT_OVERRIDE;
     OSString *getProduct() APPLE_KEXT_OVERRIDE;
     OSString *getManufacturer() APPLE_KEXT_OVERRIDE;
+    UInt32 getLocationID() APPLE_KEXT_OVERRIDE;
     UInt32 getVendorID() APPLE_KEXT_OVERRIDE;
     UInt32 getProductID() APPLE_KEXT_OVERRIDE;
 };
@@ -243,6 +282,17 @@ bool BabylonAlsService::handleStart(IOService *provider) {
     for (size_t i = 0; i < sizeof(kAlsInitNumProps) / sizeof(kAlsInitNumProps[0]); ++i) {
         setNumberProp(this, kAlsInitNumProps[i].key, kAlsInitNumProps[i].val);
     }
+    uint64_t seed = 0ULL;
+    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+        OSData *id = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+        if (id && id->getLength() >= sizeof(seed)) {
+            memcpy(&seed, id->getBytesNoCopy(), sizeof(seed));
+        }
+        chosen->release();
+    }
+    char containerUuid[37];
+    formatBuiltinDisplayContainerUuid(seed, containerUuid);
+    setProperty("kUSBContainerID", containerUuid);
     return true;
 }
 
@@ -290,6 +340,7 @@ UInt32 BabylonAlsService::getReportInterval() { return _reportIntervalUs; }
 OSString *BabylonAlsService::getTransport() { return _transport; }
 OSString *BabylonAlsService::getProduct() { return _product; }
 OSString *BabylonAlsService::getManufacturer() { return _manufacturer; }
+UInt32 BabylonAlsService::getLocationID() { return 5u; }
 UInt32 BabylonAlsService::getVendorID() { return 0u; }
 UInt32 BabylonAlsService::getProductID() { return 0u; }
 
@@ -307,6 +358,19 @@ IOReturn BabylonAlsService::setProperties(OSObject *properties) {
     return kIOReturnSuccess;
 }
 
+IOReturn BabylonAlsService::setSystemProperties(OSDictionary *properties) {
+    if (properties) {
+        if (OSNumber *ri = OSDynamicCast(OSNumber, properties->getObject("ReportInterval"))) {
+            UInt32 us = ri->unsigned32BitValue();
+            if (us < kMinReportUs) us = kMinReportUs;
+            if (us > kMaxReportUs) us = kMaxReportUs;
+            _reportIntervalUs = us;
+            setNumberProp(this, "ReportInterval", _reportIntervalUs);
+        }
+    }
+    return super::setSystemProperties(properties);
+}
+
 IOHIDEvent *BabylonAlsService::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options) {
     if (type == kAlsEventType) {
         uint32_t luxMilli = 0u, cctK = 0u, seq = 0u;
@@ -315,6 +379,15 @@ IOHIDEvent *BabylonAlsService::copyEvent(IOHIDEventType type, IOHIDEvent *matchi
         return buildColorAlsEvent(mach_absolute_time(), luxMilli, cctK);
     }
     return super::copyEvent(type, matching, options);
+}
+
+IOHIDEvent *BabylonAlsService::copyMatchingEvent(OSDictionary *matching) {
+    if (matching) {
+        if (OSNumber *typeNum = OSDynamicCast(OSNumber, matching->getObject("EventType"))) {
+            if (typeNum->unsigned32BitValue() != kAlsEventType) return nullptr;
+        }
+    }
+    return copyEvent(kAlsEventType, nullptr, 0u);
 }
 
 void BabylonAlsService::onPollTimer(OSObject *owner, IOTimerEventSource *sender) {
@@ -338,6 +411,8 @@ void BabylonAlsService::pollAndDispatch() {
     const bool heartbeat = !_sentInitial ||
                            (tMs >= _lastDispatchMs && (tMs - _lastDispatchMs) >= kHidHeartbeatMs);
     if (!_sentInitial || (live && seq != _lastSeq) || heartbeat) {
+        const uint32_t luxInt = (luxMilli + 500u) / 1000u;
+        setNumberProp(this, "CurrentLux", luxInt);
         IOHIDEvent *ev = buildColorAlsEvent(mach_absolute_time(), luxMilli, cctK);
         if (ev) {
             dispatchEvent(ev, 0u);
