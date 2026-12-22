@@ -1068,7 +1068,30 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         return false;
     };
 
-    // Release keys no longer held
+    struct ModKeyEntry { uint8_t bit; CGKeyCode vk; };
+    static const ModKeyEntry kModEntries[8] = {
+        { opd2515_kbd::kModLCtrl,  0x3B },
+        { opd2515_kbd::kModLShift, 0x38 },
+        { opd2515_kbd::kModLOpt,   0x3A },
+        { opd2515_kbd::kModLCmd,   0x37 },
+        { opd2515_kbd::kModRCtrl,  0x3E },
+        { opd2515_kbd::kModRShift, 0x3C },
+        { opd2515_kbd::kModROpt,   0x3D },
+        { opd2515_kbd::kModRCmd,   0x36 },
+    };
+
+    auto postModFlags = [&](uint8_t bit, CGKeyCode vk, uint8_t curMask) {
+        (void)bit;
+        CGEventRef ev = CGEventCreateKeyboardEvent(src, vk, true);
+        if (ev) {
+            CGEventSetType(ev, kCGEventFlagsChanged);
+            CGEventSetFlags(ev, hidModsToCGFlags(curMask));
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+    };
+
+    // 1. Release keys no longer held (while previous modifiers are still active)
     for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys; ++i) {
         uint8_t u = _cgHeldKeys[i];
         if (u != 0 && !containsKey(newKeys, u)) {
@@ -1084,7 +1107,17 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
     }
 
-    // Press newly added keys
+    // 2. Press newly added modifiers BEFORE pressing newly added keys (also supports modifier-only holds!)
+    uint8_t curMods = _cgHeldMods;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t bit = kModEntries[i].bit;
+        if ((newMods & bit) && !(curMods & bit)) {
+            curMods |= bit;
+            postModFlags(bit, kModEntries[i].vk, curMods);
+        }
+    }
+
+    // 3. Press newly added keys
     for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys; ++i) {
         uint8_t u = newKeys[i];
         if (u != 0 && !containsKey(_cgHeldKeys, u)) {
@@ -1100,9 +1133,34 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         }
     }
 
+    // 4. Release modifiers that are no longer held
+    for (int i = 0; i < 8; ++i) {
+        uint8_t bit = kModEntries[i].bit;
+        if (!(newMods & bit) && (curMods & bit)) {
+            curMods &= (uint8_t)(~bit);
+            postModFlags(bit, kModEntries[i].vk, curMods);
+        }
+    }
+
     _cgHeldMods = newMods;
     memcpy(_cgHeldKeys, newKeys, opd2515_kbd::kKbdMaxKeys);
     CFRelease(src);
+}
+
+- (BOOL)sendFnKeyDown:(BOOL)down {
+    dispatch_async(_hidIoQueue, ^{
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        if (!src) return;
+        CGEventRef ev = CGEventCreateKeyboardEvent(src, (CGKeyCode)0x3F, down ? true : false);
+        if (ev) {
+            CGEventSetType(ev, kCGEventFlagsChanged);
+            CGEventSetFlags(ev, down ? kCGEventFlagMaskSecondaryFn : 0);
+            CGEventPost(kCGHIDEventTap, ev);
+            CFRelease(ev);
+        }
+        CFRelease(src);
+    });
+    return YES;
 }
 
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count {

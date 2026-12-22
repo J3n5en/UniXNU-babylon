@@ -94,7 +94,7 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -153,6 +153,7 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
+bool gDriverAvailPosted;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
 bool gKeyed;   // the last join used a passphrase
@@ -200,6 +201,11 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = sheng_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+}
+void post_driver_available() {
+  const uint32_t avail = 1u;
+  post_event(kEvDriverAvailable, &avail, sizeof avail);
+  post_event(kEvPowerChanged, nullptr, 0);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
@@ -716,7 +722,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); if (gPower) post_driver_available(); else post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); if (gPower) post_driver_available(); else post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -1049,6 +1055,7 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   nw_wifi_power(1);
   if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
   sheng_wifi_wake();
+  post_driver_available();
   sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
 }
 #if !SHENG_WIFI_ETHERNET
@@ -1232,7 +1239,14 @@ void trafficLog(void *, wait_result_t) {
     IOSleep(1000); nw_wifi_status st; nw_wifi_status_get(&st);
     age_rx_spares();
 #if SHENG_WIFI_ETHERNET
-    if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }
+    if (!gIf) {
+      gIf = sheng_ethernet_ifnet();
+      if (!gIf) continue;
+      if (!gDriverAvailPosted) {
+        gDriverAvailPosted = true;
+        post_driver_available();
+      }
+    }
 #endif
     if (diagnostics && second % 10 == 0) {
       nw_control_stats control{}; nw_wifi_control_stats_get(&control);
@@ -1334,6 +1348,10 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
   nw_wifi_set_events(&gEvents);
+  if (gIf) {
+    gDriverAvailPosted = true;
+    post_driver_available();
+  }
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }

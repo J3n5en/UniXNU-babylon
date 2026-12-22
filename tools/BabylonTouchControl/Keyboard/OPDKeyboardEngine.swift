@@ -28,7 +28,7 @@ import Foundation
 public struct OPDEngineKeyRect: Equatable, Sendable {
     public let id: String
     public let primaryChar: String     // lowercase ASCII or label (e.g. "a", " ", "backspace")
-    public let flickChar: String?      // secondary downward-flick char (e.g. "1", "@")
+    public let flickChar: String?      // secondary vertical-flick char (swipe up or down, e.g. "1", "@")
     public let isLetter: Bool
     public let isSpace: Bool
     public let isBackspace: Bool
@@ -389,17 +389,18 @@ public final class OPDKeyStrokeStateMachine {
             let dt = timestamp - t.downTime
             if t.key.flickChar != nil {
                 let absDx = abs(dx)
-                let verticalOK = dy >= absDx * config.flickMinVerticalRatio
-                if dy >= config.flickCommitDyPt && verticalOK && dt <= config.flickMaxDurationSec {
+                let absDy = abs(dy)
+                let verticalOK = absDy >= absDx * config.flickMinVerticalRatio
+                if absDy >= config.flickCommitDyPt && verticalOK && dt <= config.flickMaxDurationSec {
                     t.previewingFlick = true
                     if allowFlickCommitOnMove {
                         t.committedFlick = true
                         t.committed = true
                         actions.append(contentsOf: commitKey(t.key, isFlick: true, timestamp: timestamp))
                     }
-                } else if dy >= config.flickPreviewDyPt && dy >= absDx * (config.flickMinVerticalRatio * 0.82) {
+                } else if absDy >= config.flickPreviewDyPt && absDy >= absDx * (config.flickMinVerticalRatio * 0.82) {
                     t.previewingFlick = true
-                } else if dy < config.flickPreviewDyPt - 2.0 {
+                } else if absDy < config.flickPreviewDyPt - 2.0 {
                     t.previewingFlick = false
                 }
             }
@@ -434,11 +435,12 @@ public final class OPDKeyStrokeStateMachine {
 
         let dx = point.x - t.downPoint.x
         let dy = point.y - t.downPoint.y
+        let absDy = abs(dy)
         let dt = timestamp - t.downTime
         let isFlick = (t.key.flickChar != nil) &&
-                      (dy >= config.flickCommitDyPt || (t.previewingFlick && dy >= config.flickPreviewDyPt + 3.0)) &&
-                      dy >= abs(dx) * (config.flickMinVerticalRatio * 0.85) &&
-                      dt <= config.flickMaxDurationSec + 0.14
+                      (absDy >= config.flickCommitDyPt || (t.previewingFlick && absDy >= config.flickPreviewDyPt + 3.0)) &&
+                      absDy >= abs(dx) * (config.flickMinVerticalRatio * 0.85) &&
+                      dt <= config.flickMaxDurationSec + 0.30
 
         // If finger slid far outside the entire keyplane (e.g. > 58 pt from any key), treat as cancel!
         if !isFlick && !t.key.isSpace {
@@ -458,10 +460,10 @@ public final class OPDKeyStrokeStateMachine {
         return commitKey(finalKey, isFlick: isFlick, timestamp: timestamp)
     }
 
-    /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay.
+    /// Called by Backspace auto-repeat timer: char-level initially, then word-level after delay (English only).
     public func handleBackspaceRepeatTick(timestamp: Double) -> OPDEngineAction {
         let elapsed = backspaceHoldStart.map { timestamp - $0 } ?? 0.0
-        let wordLevel = elapsed >= config.backspaceWordAccelDelaySec
+        let wordLevel = !isChineseActive && elapsed >= config.backspaceWordAccelDelaySec
         if wordLevel {
             deleteWordFromBuffer()
         } else if !typedBuffer.isEmpty {

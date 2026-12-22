@@ -16,7 +16,10 @@ BOARD_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UNIXNU_DIR="${UNIXNU_DIR:-$(cd "${BOARD_ROOT}/../UniXNU" && pwd)}"
 UEFI_DIR="${UEFI_DIR:-$(cd "${BOARD_ROOT}/../uefi-sheng" && pwd)}"
 OS_PROFILE="${OS_PROFILE:-macos-27.3-26C5035r}"
-CHIP_ID="${BABYLON_CHIP_ID:-1a2b3c4d}"
+CHIP_ID="${BABYLON_CHIP_ID:-}"
+if [[ -z "$CHIP_ID" && -f "${BOARD_ROOT}/.babylon_chip_id" ]]; then
+  CHIP_ID="$(tr -d '[:space:]' < "${BOARD_ROOT}/.babylon_chip_id")"
+fi
 MACOS_SDK="${MACOS_SDK:-/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk}"
 
 AUDIT_ONLY=0
@@ -39,7 +42,7 @@ Options:
   --skip-gate-c         Skip Gate C unit tests
   --unixnu DIR          Override UniXNU repo path (default: ../UniXNU)
   --uefi DIR            Override uefi-sheng path (default: ../uefi-sheng)
-  --unique-chip-id HEX  Override unique-chip-id (default: $BABYLON_CHIP_ID or 1a2b3c4d)
+  --unique-chip-id HEX  Device unique-chip-id (required for payload; or set BABYLON_CHIP_ID / .babylon_chip_id)
   -h, --help            Show this help
 EOF
 }
@@ -83,6 +86,15 @@ if command -v brew >/dev/null 2>&1; then
     esac
   fi
   unset _LLVM_PREFIX
+fi
+
+if [[ "$AUDIT_ONLY" -eq 0 && "$BOOTIMG_ONLY" -eq 0 ]]; then
+  if [[ -z "$CHIP_ID" ]]; then
+    echo "ERROR: --unique-chip-id (or BABYLON_CHIP_ID / .babylon_chip_id) is required to build payload." >&2
+    echo "       Never use a placeholder chip-id on an existing install (it changes IOPlatformUUID & Keychain!)." >&2
+    exit 2
+  fi
+  echo "==> Using unique-chip-id: ${CHIP_ID}"
 fi
 
 T_START=$SECONDS

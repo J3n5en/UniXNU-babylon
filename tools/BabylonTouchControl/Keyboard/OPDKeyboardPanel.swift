@@ -876,6 +876,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private static let prefKeyExtSilence  = "KbdSilenceOnExternalKeyboard"
     private static let prefKeyCustomSlots = "KbdCustomShortcuts"
     private static let prefKeySound       = "KbdKeySoundEnabled"
+    private static let prefKeyRepeat      = "KbdKeyRepeatEnabled"
+    private static let prefKeyFloatScOn   = "KbdFloatingShortcutsEnabled"
+    private static let prefKeyFloatScList = "KbdFloatingShortcutsList"
     private static let prefKeyQuickType   = "KbdQuickTypeEnabled"
     private static let prefKeyQuickPath   = "KbdQuickPathEnabled"
     private static let prefKeyHitBias     = "KbdDynamicHitBiasEnabled"
@@ -991,6 +994,26 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             }
         }
     }
+    @Published var keyRepeatEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(keyRepeatEnabled, forKey: Self.prefKeyRepeat)
+            keyView.keyRepeatEnabled = keyRepeatEnabled
+        }
+    }
+    @Published var floatingShortcutsEnabled: Bool = false {
+        didSet {
+            UserDefaults.standard.set(floatingShortcutsEnabled, forKey: Self.prefKeyFloatScOn)
+            syncFloatingShortcuts()
+        }
+    }
+    @Published var floatingShortcuts: [OPDFloatingShortcut] = OPDFloatingShortcut.defaultList {
+        didSet {
+            if let data = try? JSONEncoder().encode(floatingShortcuts) {
+                UserDefaults.standard.set(data, forKey: Self.prefKeyFloatScList)
+            }
+            syncFloatingShortcuts()
+        }
+    }
 
     let inputSources = OPDInputSourceManager()
     weak var bridge: OPDTouchBridge?
@@ -1009,6 +1032,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private let calloutView: OPDKeyCalloutView
     private let quickType = OPDQuickTypeEngine()
     private let precisionAssist = OPDPrecisionLongPressAssist()
+    private var floatingShortcutManager: OPDFloatingShortcutManager?
     private var imeIPC: OPDDatagramEndpoint?
     private var lastIMEPongTime: CFTimeInterval = 0
     private var isCandidateGridExpanded: Bool = false
@@ -1125,8 +1149,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.sizeScale = CGFloat(keyboardScale)
         keyView.landscapeStyle = landscapeLayoutStyle
         keyView.keySoundEnabled = keySoundEnabled
+        keyView.keyRepeatEnabled = keyRepeatEnabled
         keyView.quickPathEnabled = quickPathEnabled
         keyView.enableDynamicHitBias = dynamicHitBiasEnabled
+        let fsm = OPDFloatingShortcutManager(bridge: bridge)
+        fsm.onPositionSaved = { [weak self] itemID, origin in
+            guard let self, let idx = self.floatingShortcuts.firstIndex(where: { $0.id == itemID }) else { return }
+            self.floatingShortcuts[idx].posX = Double(origin.x)
+            self.floatingShortcuts[idx].posY = Double(origin.y)
+        }
+        floatingShortcutManager = fsm
         topBarView.delegate = self
         topBarView.isFloating = floating
         topBarView.sizeScale = CGFloat(keyboardScale)
@@ -1303,6 +1335,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                     self.relayoutPanel(animated: false)
                 }
                 self.repositionEdgeCapsule()
+                self.floatingShortcutManager?.repositionAllForScreenChange()
             }
         })
 
@@ -1331,6 +1364,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         })
 
         updateEdgeCapsuleVisibility()
+        syncFloatingShortcuts()
         warmUpPanelIfNeeded()
     }
 
@@ -1388,6 +1422,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         dncObservers.removeAll()
         edgeCapsulePanel?.orderOut(nil)
         edgeCapsulePanel = nil
+        floatingShortcutManager?.stopAll()
     }
 
     private func loadPreferences() {
@@ -1424,6 +1459,16 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
         if ud.object(forKey: Self.prefKeySound) != nil {
             keySoundEnabled = ud.bool(forKey: Self.prefKeySound)
+        }
+        if ud.object(forKey: Self.prefKeyRepeat) != nil {
+            keyRepeatEnabled = ud.bool(forKey: Self.prefKeyRepeat)
+        }
+        if ud.object(forKey: Self.prefKeyFloatScOn) != nil {
+            floatingShortcutsEnabled = ud.bool(forKey: Self.prefKeyFloatScOn)
+        }
+        if let data = ud.data(forKey: Self.prefKeyFloatScList),
+           let decoded = try? JSONDecoder().decode([OPDFloatingShortcut].self, from: data) {
+            floatingShortcuts = decoded
         }
         if ud.object(forKey: Self.prefKeyQuickType) != nil {
             quickTypeEnabled = ud.bool(forKey: Self.prefKeyQuickType)
@@ -1840,6 +1885,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if isVisible && panel.frame.contains(pt) { return true }
         if let p = popoverPanel, p.isVisible && p.frame.contains(pt) { return true }
         if let c = edgeCapsulePanel, c.isVisible && c.frame.contains(pt) { return true }
+        if floatingShortcutManager?.containsScreenPoint(pt) == true { return true }
         return false
     }
 
@@ -2032,6 +2078,19 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         candidateGridView.isDarkAppearance = effectiveDark
         updateBackdrop()
         updateEdgeCapsuleAppearance()
+        syncFloatingShortcuts()
+    }
+
+    func syncFloatingShortcuts() {
+        floatingShortcutManager?.sync(enabled: floatingShortcutsEnabled, items: floatingShortcuts, isDark: effectiveDark)
+    }
+
+    func resetAllFloatingShortcutPositions() {
+        for idx in floatingShortcuts.indices {
+            floatingShortcuts[idx].posX = nil
+            floatingShortcuts[idx].posY = nil
+        }
+        floatingShortcutManager?.repositionAllForScreenChange()
     }
 
     private func updateBackdrop() {

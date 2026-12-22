@@ -1098,9 +1098,10 @@ static void ftsEventLoop(Session &s) {
     for (;;) {
         const bool sleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
         const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
-        const uint32_t dispMode = &babylon_active_display ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
-        const bool folded = gSecTouchEnabled && (dispMode == 1u || (&babylon_fold_closed &&
-                            __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0));
+        const bool hasDispMode = (&babylon_active_display != nullptr);
+        const uint32_t dispMode = hasDispMode ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
+        const bool folded = gSecTouchEnabled && (hasDispMode ? (dispMode == 1u)
+                            : (&babylon_fold_closed && __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0));
         if (sleeping || panelOff || folded) {
             if (sleeping) sawSleep = true;
             if (!wasYielded) {
@@ -2302,8 +2303,10 @@ static void secFtsThread(void *, wait_result_t) {
     for (;;) {
         const bool sleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
         const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
-        const uint32_t dispMode = &babylon_active_display ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
-        const bool outerActive = (dispMode >= 1u) || (&babylon_fold_closed && __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0);
+        const bool hasDispMode = (&babylon_active_display != nullptr);
+        const uint32_t dispMode = hasDispMode ? __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE) : 0u;
+        const bool outerActive = hasDispMode ? (dispMode >= 1u)
+                                 : (&babylon_fold_closed && __atomic_load_n(&babylon_fold_closed, __ATOMIC_ACQUIRE) != 0);
         if (sleeping || panelOff || !outerActive) {
             if (sleeping) sawSleep = true;
             if (!wasYielded) {

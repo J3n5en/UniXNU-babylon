@@ -1286,6 +1286,19 @@ static bool snsSetStream(uint32_t kind, bool enable, uint32_t hz) {
     return ok;
 }
 
+static bool snsSetStreamPaced(uint32_t kind, bool enable, uint32_t hz, uint32_t maxTries, bool abortOnSleep) {
+    if (!gSns || kind >= kKindCount || !gSns->slots[kind].found) return false;
+    for (uint32_t attempt = 0u; attempt < maxTries; ++attempt) {
+        if (abortOnSleep && __atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) return false;
+        if (snsSetStream(kind, enable, hz)) {
+            IOSleep(15);
+            return true;
+        }
+        IOSleep(25);
+    }
+    return false;
+}
+
 static void snsProbeAndStart() {
     if (!gSns) return;
     uint32_t node = 0, port = 0, inst = 0;
@@ -1309,15 +1322,15 @@ static void snsProbeAndStart() {
         for (int wait = 0; wait < 80 && !gSns->slots[k].answered; ++wait) IOSleep(10);
     }
 
-    (void)snsSetStream(kKindHingeAngle, true, 0u);
+    (void)snsSetStreamPaced(kKindHingeAngle, true, 0u, 6u, false);
     if (!gSns->slots[kKindHingeAngle].found) {
-        (void)snsSetStream(kKindLidAngle, true, 0u);
+        (void)snsSetStreamPaced(kKindLidAngle, true, 0u, 6u, false);
     }
-    (void)snsSetStream(kKindFoldStatus, true, 0u);
-    (void)snsSetStream(kKindDigitalHall, true, 0u);
-    (void)snsSetStream(kKindHall, true, 0u);
-    (void)snsSetStream(kKindDevOrient, true, 0u);
-    (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
+    (void)snsSetStreamPaced(kKindFoldStatus, true, 0u, 6u, false);
+    (void)snsSetStreamPaced(kKindDigitalHall, true, 0u, 6u, false);
+    (void)snsSetStreamPaced(kKindHall, true, 0u, 6u, false);
+    (void)snsSetStreamPaced(kKindDevOrient, true, 0u, 6u, false);
+    (void)snsSetStreamPaced(kKindAccel, true, gSns->snsAccelHz, 6u, false);
 
     // Subscribe to primary ALS (prefer "ambient_light") + secondary outer ALS ("ambient_light_sec").
     static const uint32_t kAlsPriority[] SNS_DC = {
@@ -1332,12 +1345,12 @@ static void snsProbeAndStart() {
     }
     gSns->activeAlsKind = alsKind;
     if (alsKind >= 0) {
-        (void)snsSetStream(static_cast<uint32_t>(alsKind), true, 0u);
+        (void)snsSetStreamPaced(static_cast<uint32_t>(alsKind), true, 0u, 6u, false);
         SNS_LOG("babylon-sns: primary ALS subscribed via '%s'\n", kKindNames[alsKind]);
     }
     if (gSns->slots[kKindLightSec].found && alsKind != static_cast<int32_t>(kKindLightSec)) {
         gSns->activeAlsSecKind = static_cast<int32_t>(kKindLightSec);
-        (void)snsSetStream(kKindLightSec, true, 0u);
+        (void)snsSetStreamPaced(kKindLightSec, true, 0u, 6u, false);
         SNS_LOG("babylon-sns: secondary ALS subscribed via 'ambient_light_sec'\n");
     }
 
@@ -1348,7 +1361,7 @@ static void snsProbeAndStart() {
     for (uint32_t i = 0u; i < 4u; ++i) {
         const uint32_t k = kCctKinds[i];
         if (gSns->slots[k].found) {
-            (void)snsSetStream(k, true, 0u);
+            (void)snsSetStreamPaced(k, true, 0u, 6u, false);
             SNS_LOG("babylon-sns: color CCT subscribed via '%s'\n", kKindNames[k]);
         }
     }
@@ -1662,46 +1675,75 @@ static void wakeResumeWorker(void *, wait_result_t) {
     static constexpr uint32_t kFoldKinds[5] = {
         kKindHingeAngle, kKindLidAngle, kKindFoldStatus, kKindDigitalHall, kKindHall,
     };
+    static constexpr uint32_t kCctKinds[4] = {
+        kKindDualCct, kKindCctFront, kKindCctFrontSec, kKindCctBack,
+    };
+    auto resubscribeAll = [&](bool refreshFold) -> uint32_t {
+        uint32_t failures = 0u;
+        auto want = [&](uint32_t kind, uint32_t hz) {
+            if (!gSns->slots[kind].found) return;
+            if (!snsSetStreamPaced(kind, true, hz, 6u, true)) ++failures;
+        };
+        want(kKindDevOrient, 0u);
+        want(kKindAccel, gSns->snsAccelHz);
+        if (gSns->activeAlsKind >= 0) want(static_cast<uint32_t>(gSns->activeAlsKind), 0u);
+        if (gSns->activeAlsSecKind >= 0) want(static_cast<uint32_t>(gSns->activeAlsSecKind), 0u);
+        for (uint32_t i = 0u; i < 4u; ++i) want(kCctKinds[i], 0u);
+
+        if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) return failures;
+        if (refreshFold) {
+            for (uint32_t i = 0u; i < 5u; ++i) {
+                const uint32_t k = kFoldKinds[i];
+                if (k == kKindLidAngle && gSns->slots[kKindHingeAngle].found) continue;
+                if (gSns->slots[k].found) (void)snsSetStreamPaced(k, false, 0u, 4u, true);
+            }
+            IOSleep(60);
+            if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) return failures;
+        }
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            const uint32_t k = kFoldKinds[i];
+            if (k == kKindLidAngle && gSns->slots[kKindHingeAngle].found) continue;
+            if (gSns->slots[k].found && !snsSetStreamPaced(k, true, 0u, 8u, true)) ++failures;
+        }
+        return failures;
+    };
+
     for (;;) {
         if (!gSns) break;
         if (__atomic_exchange_n(&gSns->wakeWorkPending, 0u, __ATOMIC_ACQ_REL) == 0u) break;
         if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) break;
 
-        IOSleep(50);
+        IOSleep(80);
         if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) break;
 
-        if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, true, 0u);
-        if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, true, gSns->snsAccelHz);
-        if (gSns->wasLightActiveBeforeSleep && gSns->activeAlsKind >= 0) {
-            (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), true, 0u);
-        }
-        if (gSns->wasLightSecActiveBeforeSleep && gSns->activeAlsSecKind >= 0) {
-            (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsSecKind), true, 0u);
-        }
-        static const uint32_t kCctKinds[4] = {
-            kKindDualCct, kKindCctFront, kKindCctFrontSec, kKindCctBack,
-        };
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            if ((gSns->wasCctActiveMask & (1u << i)) != 0u) {
-                (void)snsSetStream(kCctKinds[i], true, 0u);
+        const uint32_t indBefore = __atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE);
+        const uint32_t fail1 = resubscribeAll(true);
+        SNS_LOG("babylon-sns: wake refresh done (fail=%u ind=%u)\n", fail1, indBefore);
+
+        // Self-healing check: accel streams continuously when awake; if zero indications arrive
+        // within 1.5s after wake, refresh QRTR service binding and retry once.
+        bool wokeClean = true;
+        for (uint32_t step = 0u; step < 15u; ++step) {
+            IOSleep(100);
+            if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) {
+                wokeClean = false;
+                break;
             }
+            if (__atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE) != indBefore) break;
         }
-
-        // Force-refresh on-change fold/hinge/hall streams (disable -> 50 ms -> enable)
-        // so Qualcomm SEE re-arms stalled instances and pushes current live hinge angle/hall state.
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            const uint32_t k = kFoldKinds[i];
-            if (k == kKindLidAngle && gSns->slots[kKindHingeAngle].found) continue;
-            if (gSns->slots[k].found) (void)snsSetStream(k, false, 0u);
+        if (wokeClean && __atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE) == indBefore) {
+            uint32_t node = 0u, port = 0u, inst = 0u;
+            if (sheng_qrtr_find_service(kQmiSvcSnsClient, &node, &port, &inst) == 0 && node && port) {
+                __atomic_store_n(&gSns->snsNode, node, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSns->snsPort, port, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSns->snsInst, inst, __ATOMIC_RELEASE);
+            }
+            const uint32_t fail2 = resubscribeAll(false);
+            SNS_LOG("babylon-sns: wake stall recovery pass (fail=%u ind=%u node=%u port=0x%x)\n",
+                    fail2, __atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE),
+                    __atomic_load_n(&gSns->snsNode, __ATOMIC_ACQUIRE),
+                    __atomic_load_n(&gSns->snsPort, __ATOMIC_ACQUIRE));
         }
-        IOSleep(50);
-        if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) break;
-        for (uint32_t i = 0u; i < 5u; ++i) {
-            const uint32_t k = kFoldKinds[i];
-            if (k == kKindLidAngle && gSns->slots[kKindHingeAngle].found) continue;
-            if (gSns->slots[k].found) (void)snsSetStream(k, true, 0u);
-        }
-        SNS_LOG("babylon-sns: wake refresh done (hinge/hall re-subscribed)\n");
     }
     if (gSns) {
         __atomic_store_n(&gSns->wakeWorkBusy, 0u, __ATOMIC_RELEASE);
@@ -1723,28 +1765,30 @@ extern "C" void babylon_sensors_set_sleep(int sleeping) {
     if (!gSns) return;
     if (sleeping) {
         if (__atomic_exchange_n(&gSns->sleeping, 1u, __ATOMIC_ACQ_REL) == 0u) {
-            gSns->wasAccelActiveBeforeSleep    = gSns->slots[kKindAccel].active;
-            gSns->wasDoActiveBeforeSleep       = gSns->slots[kKindDevOrient].active;
+            gSns->wasAccelActiveBeforeSleep    = gSns->slots[kKindAccel].found;
+            gSns->wasDoActiveBeforeSleep       = gSns->slots[kKindDevOrient].found;
             gSns->wasLightActiveBeforeSleep    = (gSns->activeAlsKind >= 0 &&
-                                                  gSns->slots[gSns->activeAlsKind].active);
+                                                  gSns->slots[gSns->activeAlsKind].found);
             gSns->wasLightSecActiveBeforeSleep = (gSns->activeAlsSecKind >= 0 &&
-                                                  gSns->slots[gSns->activeAlsSecKind].active);
-            if (gSns->wasAccelActiveBeforeSleep) (void)snsSetStream(kKindAccel, false, 0u);
-            if (gSns->wasDoActiveBeforeSleep)    (void)snsSetStream(kKindDevOrient, false, 0u);
-            if (gSns->wasLightActiveBeforeSleep) {
-                (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsKind), false, 0u);
-            }
-            if (gSns->wasLightSecActiveBeforeSleep) {
-                (void)snsSetStream(static_cast<uint32_t>(gSns->activeAlsSecKind), false, 0u);
-            }
+                                                  gSns->slots[gSns->activeAlsSecKind].found);
+            auto stopIfActive = [](uint32_t kind) {
+                if (gSns->slots[kind].active) {
+                    (void)snsSetStream(kind, false, 0u);
+                    IOSleep(5);
+                }
+            };
+            stopIfActive(kKindAccel);
+            stopIfActive(kKindDevOrient);
+            if (gSns->activeAlsKind >= 0) stopIfActive(static_cast<uint32_t>(gSns->activeAlsKind));
+            if (gSns->activeAlsSecKind >= 0) stopIfActive(static_cast<uint32_t>(gSns->activeAlsSecKind));
             static const uint32_t kCctKinds[4] = {
                 kKindDualCct, kKindCctFront, kKindCctFrontSec, kKindCctBack,
             };
             gSns->wasCctActiveMask = 0u;
             for (uint32_t i = 0u; i < 4u; ++i) {
-                if (gSns->slots[kCctKinds[i]].active) {
+                if (gSns->slots[kCctKinds[i]].found) {
                     gSns->wasCctActiveMask |= static_cast<uint8_t>(1u << i);
-                    (void)snsSetStream(kCctKinds[i], false, 0u);
+                    stopIfActive(kCctKinds[i]);
                 }
             }
             // Keep hinge_angle, fold_status & digital_hall_switch active during sleep.

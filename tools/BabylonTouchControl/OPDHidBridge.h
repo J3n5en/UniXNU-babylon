@@ -108,6 +108,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // Virtual Keyboard: Feature Report ID 7 when kernel HID connected, CGEventPost fallback otherwise
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
+- (BOOL)sendFnKeyDown:(BOOL)down;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
 - (BOOL)clearAllKeys;
 - (BOOL)setDirectTouchRectX0:(uint16_t)x0 y0:(uint16_t)y0 x1:(uint16_t)x1 y1:(uint16_t)y1 flags:(uint8_t)flags;

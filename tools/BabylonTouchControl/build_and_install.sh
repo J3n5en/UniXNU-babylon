@@ -62,6 +62,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardLayout.swift" \
   "$SCRIPT_DIR/Keyboard/OPDTopBarView.swift" \
   "$SCRIPT_DIR/Keyboard/OPDMultiTouchKeyView.swift" \
+  "$SCRIPT_DIR/Keyboard/OPDFloatingShortcuts.swift" \
   "$SCRIPT_DIR/Keyboard/OPDKeyboardPanel.swift" \
   "$SCRIPT_DIR/Keyboard/OPDFocusMonitor.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
@@ -83,6 +84,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <string>MIX Fold 3 控制中心</string>
     <key>CFBundleExecutable</key>
     <string>BabylonTouchControl</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.unixnu.BabylonTouchControl</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -108,6 +111,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if [ -f "$SCRIPT_DIR/Resources/AppIcon.icns" ]; then
+  cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 echo "==> [3/5] Compiling Control Center ControlWidget extension (.appex)..."
 cat > "$OUT_DIR/protocols.json" <<'JSON'

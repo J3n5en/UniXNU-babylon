@@ -748,6 +748,7 @@ extern "C" int babylon_set_active_display(uint32_t mode) {
     const uint32_t prev = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
     __atomic_store_n(&babylon_active_display, mode, __ATOMIC_RELEASE);
     if (mode == 0u) {
+        __atomic_store_n(&babylon_fold_closed, 0u, __ATOMIC_RELEASE);
         // Synchronously reopen Clamshell/inner display before relighting DSI0 so CoreBrightness/wakeFired cannot push stale DBV=0.
         babylonRestoreInnerDisplaySync();
         // Return outer VIG2 to boot FB (0xb8fc9900/0x10e0) and wait for CTL1_FLUSH latch while DSI1 TE is still alive (before DCS 0x28).
@@ -763,6 +764,7 @@ extern "C" int babylon_set_active_display(uint32_t mode) {
         native_legacy_direct_set_fold_bypass(0u);
         sheng_dpu9_reset_layout();
     } else if (mode == 1u) {
+        __atomic_store_n(&babylon_fold_closed, 1u, __ATOMIC_RELEASE);
         // Return inner VIG0/VIG1 to boot FB and wait for CTL0_FLUSH latch while DSI0 TE is still alive (before DCS 0x28).
         native_legacy_direct_set_fold_bypass(1u);
         (void)babylonSendDsiShort(SHENG_DISP_DSI0_BASE, SHENG_MIPI_DCS_SET_DISPLAY_OFF);

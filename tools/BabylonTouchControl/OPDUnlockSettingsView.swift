@@ -169,7 +169,7 @@ final class OPDUnlockDaemonClient {
         }
         for info in list {
             guard let owner = info[kCGWindowOwnerName as String] as? String,
-                  owner == "WindowServer" else { continue }
+                  owner == "Window Server" || owner == "WindowServer" else { continue }
             guard let layer = info[kCGWindowLayer as String] as? Int,
                   layer >= 2_147_483_645 else { continue }
             if let bounds = info[kCGWindowBounds as String] as? [String: Any] {
@@ -213,6 +213,9 @@ final class OPDUnlockDaemonClient {
             if lockedOnConsole {
                 pendingSwitchOnWake = true
             }
+            if source == "screens_did_wake" {
+                wakeSettleDeadline = max(wakeSettleDeadline, now + 0.45)
+            }
             cacheLock.unlock()
             return
         }
@@ -227,7 +230,7 @@ final class OPDUnlockDaemonClient {
             wakePollScheduled = false
         }
         wakeStartTime = now
-        wakeSettleDeadline = now + 0.35
+        wakeSettleDeadline = now + 0.85
         veilClearSince = 0
         cacheLock.unlock()
 
@@ -242,7 +245,7 @@ final class OPDUnlockDaemonClient {
     }
 
     private static let kWakeVeilPollIntervalMs = 50
-    private static let kWakeVeilSettleMarginSec: CFTimeInterval = 0.20
+    private static let kWakeVeilSettleMarginSec: CFTimeInterval = 0.30
     private static let kWakeVeilMaxWaitSec: CFTimeInterval = 5.0
 
     @MainActor

@@ -78,6 +78,9 @@ struct OPDKeyboardSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
 
+    @State private var editingShortcut: OPDFloatingShortcut?
+    @State private var isCreatingShortcut: Bool = false
+
     var body: some View {
         Form {
             Section("状态") {
@@ -174,6 +177,7 @@ struct OPDKeyboardSettingsView: View {
             }
 
             Section("输入与弹出行为") {
+                Toggle("长按按键持续触发（删除 / 方向键 / 字符）", isOn: $kbd.keyRepeatEnabled)
                 Toggle("按键敲击音效", isOn: $kbd.keySoundEnabled)
                 Toggle("QuickType 候选预测栏（英文）", isOn: $kbd.quickTypeEnabled)
                 Toggle("屏幕边缘呼出胶囊", isOn: $kbd.showEdgeCapsule)
@@ -192,8 +196,123 @@ struct OPDKeyboardSettingsView: View {
                     }
                 }
             }
+
+            Section("悬浮快捷键（语音输入 / 自定义按键）") {
+                Toggle("开启悬浮快捷键", isOn: $kbd.floatingShortcutsEnabled)
+
+                Text("悬浮球可任意拖动位置，不抢占输入框焦点；支持轻点触发、按住持续按下（松手释放）或模拟双击快捷键。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ForEach(kbd.floatingShortcuts) { item in
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { item.enabled },
+                            set: { val in
+                                if let idx = kbd.floatingShortcuts.firstIndex(where: { $0.id == item.id }) {
+                                    kbd.floatingShortcuts[idx].enabled = val
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if item.symbol.isEmpty {
+                            Text("Aa")
+                                .font(.system(size: 12, weight: .bold, design: .rounded))
+                                .foregroundStyle(item.enabled ? Color.accentColor : Color.secondary)
+                                .frame(width: 22)
+                        } else {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(item.enabled ? Color.accentColor : Color.secondary)
+                                .frame(width: 22)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .font(.body)
+                                .foregroundStyle(item.enabled ? .primary : .secondary)
+                            HStack(spacing: 6) {
+                                Text(item.shortcutDisplayText)
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                                Text(item.triggerMode.shortTag)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer()
+
+                        Button("设置") {
+                            isCreatingShortcut = false
+                            editingShortcut = item
+                        }
+                        .controlSize(.small)
+
+                        Button(role: .destructive) {
+                            kbd.floatingShortcuts.removeAll { $0.id == item.id }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                HStack {
+                    Button {
+                        isCreatingShortcut = true
+                        editingShortcut = OPDFloatingShortcut(
+                            name: "语音输入",
+                            symbol: "mic.fill",
+                            mods: OPDFloatingHidMod.rOpt,
+                            usage: 0,
+                            isFnKey: false,
+                            triggerMode: .holdAndTap,
+                            enabled: true
+                        )
+                    } label: {
+                        Label("添加悬浮快捷键", systemImage: "plus.circle.fill")
+                    }
+
+                    Spacer()
+
+                    if kbd.floatingShortcuts.contains(where: { $0.posX != nil || $0.posY != nil }) {
+                        Button("重置全部位置") {
+                            kbd.resetAllFloatingShortcutPositions()
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
+        .sheet(item: $editingShortcut) { item in
+            OPDFloatingShortcutEditorSheet(
+                isNew: isCreatingShortcut,
+                item: item,
+                onSave: { updated in
+                    if let idx = kbd.floatingShortcuts.firstIndex(where: { $0.id == updated.id }) {
+                        kbd.floatingShortcuts[idx] = updated
+                    } else {
+                        kbd.floatingShortcuts.append(updated)
+                        if !kbd.floatingShortcutsEnabled {
+                            kbd.floatingShortcutsEnabled = true
+                        }
+                    }
+                    editingShortcut = nil
+                },
+                onCancel: {
+                    editingShortcut = nil
+                }
+            )
+        }
     }
 
     private func sizePresetButton(title: String, target: Double) -> some View {

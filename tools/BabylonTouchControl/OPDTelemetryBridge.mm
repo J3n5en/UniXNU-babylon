@@ -754,11 +754,12 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
         CFRelease(blob);
     }
 
-    // Best-effort IORegistry voltage/current/temperature from AppleSmartBattery or ShengBattery
-    const char *batClasses[] = { "AppleSmartBattery", "ShengBattery", "IOPMPowerSource" };
+    // Best-effort IORegistry voltage/current/temperature from ShengBattery or AppleSmartBattery
+    const char *batClasses[] = { "ShengBattery", "AppleSmartBattery", "IOPMPowerSource" };
     for (const char *cls : batClasses) {
         io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(cls));
         if (!svc) continue;
+        const BOOL isSheng = (strcmp(cls, "ShengBattery") == 0) || IOObjectConformsTo(svc, "ShengBattery");
         CFMutableDictionaryRef props = NULL;
         if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
             NSDictionary *p = CFBridgingRelease(props);
@@ -768,12 +769,19 @@ static BOOL runCommandSync(NSArray<NSString *> *args) {
             if (v) s.vbatMv = v.intValue;
             if (a) s.ibatMa = a.intValue;
             if (v && a) s.powerMw = (int32_t)((int64_t)s.vbatMv * (int64_t)s.ibatMa / 1000LL);
-            if (t && t.intValue > 0) {
-                // AppleSmartBattery reports deci-Kelvin or centi-C; normalize cleanly
+            if (t) {
+                // ShengBattery publishes Temperature in centi-°C (0.01°C, e.g. 3930 = 39.30°C);
+                // AppleSmartBattery on real Macs reports deci-Kelvin (~2930..3180).
                 double tv = t.doubleValue;
-                if (tv > 2000.0) s.batTempC = (tv / 10.0) - 273.15;
-                else if (tv > 100.0) s.batTempC = tv / 100.0;
-                else s.batTempC = tv;
+                if (isSheng) {
+                    if (tv >= -4000.0 && tv <= 9000.0) s.batTempC = tv / 100.0;
+                } else if (tv > 2000.0) {
+                    s.batTempC = (tv / 10.0) - 273.15;
+                } else if (tv > 100.0) {
+                    s.batTempC = tv / 100.0;
+                } else if (tv > 0.0) {
+                    s.batTempC = tv;
+                }
             }
             if (!s.batValid && p[@"CurrentCapacity"] && p[@"MaxCapacity"]) {
                 double mc = [p[@"MaxCapacity"] doubleValue];
@@ -1068,7 +1076,10 @@ static BOOL setDisplayRefreshRateForSession(int32_t targetHz) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             if (CGConfigureDisplayWithDisplayMode(cfg, disp, best, NULL) == kCGErrorSuccess) {
-                ok = (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess);
+                // Persist via official CoreGraphics API so loginwindow (DisplayAnyUserSets) and
+                // Aqua user session (DisplaySets) stay on the exact same Hz mode and never thrash
+                // mode 19 <-> 17 + kCGSDisplayDidReconfigure2 timeouts during Fast User Switching.
+                ok = (CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess);
             } else {
                 CGCancelDisplayConfiguration(cfg);
             }
@@ -1080,8 +1091,8 @@ static BOOL setDisplayRefreshRateForSession(int32_t targetHz) {
 
 - (BOOL)setVsyncHz:(int32_t)hz {
     if (hz != 60 && hz != 120) return NO;
-    // Prefer native CoreDisplay session-only mode switch (drives WindowServer -> setDigitalOutMode
-    // -> gRuntimeVsyncHz + CVDisplayLink atomically without touching displays.plist).
+    // Prefer native CoreDisplay mode switch (drives WindowServer -> setDigitalOutMode
+    // -> gRuntimeVsyncHz + CVDisplayLink atomically while keeping loginwindow/session Hz aligned).
     if (setDisplayRefreshRateForSession(hz)) {
         return YES;
     }

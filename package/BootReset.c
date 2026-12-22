@@ -18,6 +18,7 @@
 #define BR_DC __attribute__((section("__DATA_CONST,__const")))
 extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
 static void babylon_boot_guard_start(void);
+static void babylon_clear_stale_fastboot(void);
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
@@ -62,6 +63,7 @@ void boot_reset_install_platform(void) {
       platform_halt_restart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   IOLog("[power] platform handler %s off=%d reset=%d\n",
         installed ? "installed" : "retained", platform_off_available, platform_reset_available);
+  babylon_clear_stale_fastboot();
   babylon_boot_guard_start();
 }
 #endif
@@ -401,6 +403,28 @@ static void babylon_bg_thread(void *arg, wait_result_t wr) {
       return;
     }
   }
+}
+
+static void babylon_clear_stale_fastboot(void) {
+  uint32_t autoreset = 0, inherited = 0;
+  PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
+  PE_parse_boot_argn("uefi-watchdog", &inherited, sizeof inherited);
+  if (autoreset || inherited) return;
+  struct reset_maps m;
+  if (open_maps(&m, 1) || m.f.owner != m.a.ee) { unmap_all(&m); return; }
+  uint8_t before48 = 0;
+  if (!br_read8(m.obs, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, &before48)) {
+    const uint8_t next48 = babylon_reboot_cell_clear(before48);
+    if (next48 != before48 &&
+        sdam_write_verify_byte(m.obs, m.chn, &m.a, m.f.apid, BABYLON_SDAM_REBOOT_CELL, next48) == 0) {
+      static const char kClrFmt[] BR_DC = "[power] cleared stale sdam48 0x%02x -> 0x%02x\n";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+      IOLog(kClrFmt, (unsigned)before48, (unsigned)next48);
+#pragma clang diagnostic pop
+    }
+  }
+  unmap_all(&m);
 }
 
 static void babylon_boot_guard_start(void) {

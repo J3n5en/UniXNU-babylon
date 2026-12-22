@@ -201,6 +201,7 @@ final class OPDMultiTouchKeyView: NSView {
         didSet { stateMachine.config.enableAutoCapitalize = enableAutoCapitalize }
     }
     var keySoundEnabled: Bool = true { didSet { soundEngine.enabled = keySoundEnabled } }
+    var keyRepeatEnabled: Bool = true
     var currentLayer: OPDKeyboardLayer = .letters {
         didSet {
             if oldValue != currentLayer {
@@ -302,7 +303,7 @@ final class OPDMultiTouchKeyView: NSView {
         var variantIndex: Int
         var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
-        var repeatTimer: Timer?
+        var repeatTimer: DispatchSourceTimer?
     }
 
     private var contacts: [TouchContactID: ActiveContact] = [:]
@@ -457,7 +458,7 @@ final class OPDMultiTouchKeyView: NSView {
     func resetAllInputState(sendClear: Bool) {
         for (_, c) in contacts {
             c.longPressWork?.cancel()
-            c.repeatTimer?.invalidate()
+            c.repeatTimer?.cancel()
         }
         contacts.removeAll()
         stateMachine.reset()
@@ -844,6 +845,8 @@ final class OPDMultiTouchKeyView: NSView {
                     }
                     contacts[id]?.longPressWork = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.44, execute: work)
+                } else if keyRepeatEnabled {
+                    scheduleCharacterRepeat(for: id)
                 }
             }
 
@@ -864,22 +867,32 @@ final class OPDMultiTouchKeyView: NSView {
             let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
             contacts[id] = contact
             dispatchEngineActions(actions, now: now)
+            if keyRepeatEnabled {
+                scheduleEnterRepeat(for: id)
+            }
 
         case .backspace:
             let actions = stateMachine.handleTouchDown(touchID: numID, point: pt, timestamp: now, keys: engineKeyRects, preResolvedKey: engineRect)
             contacts[id] = contact
             dispatchEngineActions(actions, now: now)
-            scheduleBackspaceRepeat(for: id)
+            if keyRepeatEnabled {
+                scheduleBackspaceRepeat(for: id)
+            }
 
         case .forwardDelete:
             contacts[id] = contact
             enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.forwardDelete)
-            scheduleGenericRepeat(for: id, usage: OPDHidKey.forwardDelete)
+            if keyRepeatEnabled {
+                scheduleGenericRepeat(for: id, usage: OPDHidKey.forwardDelete, initialDelay: 0.32, interval: 0.055)
+            }
 
         case .tab:
             contacts[id] = contact
             enqueueQuickTap(mods: effectiveAllMods(), usage: OPDHidKey.tab)
             consumeOneShotModifiersAfterKey()
+            if keyRepeatEnabled {
+                scheduleGenericRepeat(for: id, usage: OPDHidKey.tab, initialDelay: 0.36, interval: 0.075)
+            }
 
         case .capsLock:
             contacts[id] = contact
@@ -889,7 +902,9 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id] = contact
             enqueueQuickTap(mods: effectiveAllMods(), usage: usage)
             consumeOneShotModifiersAfterKey()
-            scheduleGenericRepeat(for: id, usage: usage)
+            if keyRepeatEnabled {
+                scheduleGenericRepeat(for: id, usage: usage, initialDelay: 0.32, interval: 0.055)
+            }
 
         case .modifier(let bit, _, _):
             contact.heldModBit = bit
@@ -1080,7 +1095,7 @@ final class OPDMultiTouchKeyView: NSView {
             if !actions.isEmpty {
                 c.longPressWork?.cancel()
                 c.longPressWork = nil
-                c.repeatTimer?.invalidate()
+                c.repeatTimer?.cancel()
                 c.repeatTimer = nil
                 c.didBulkSwipeDelete = true
                 contacts[id] = c
@@ -1088,22 +1103,64 @@ final class OPDMultiTouchKeyView: NSView {
                 delegate?.keyboardViewDidBulkDelete()
                 return
             }
+            if !c.cellFrame.insetBy(dx: -20, dy: -20).contains(pt) {
+                c.longPressWork?.cancel()
+                c.longPressWork = nil
+                c.repeatTimer?.cancel()
+                c.repeatTimer = nil
+            }
+            contacts[id] = c
+            return
+        } else if case .forwardDelete = c.spec.role {
+            if !c.cellFrame.insetBy(dx: -18, dy: -18).contains(pt) {
+                c.repeatTimer?.cancel()
+                c.repeatTimer = nil
+            }
+            contacts[id] = c
+            return
+        } else if case .arrow = c.spec.role {
+            if !c.cellFrame.insetBy(dx: -18, dy: -18).contains(pt) {
+                c.repeatTimer?.cancel()
+                c.repeatTimer = nil
+            }
+            contacts[id] = c
+            return
+        } else if case .tab = c.spec.role {
+            if !c.cellFrame.insetBy(dx: -18, dy: -18).contains(pt) {
+                c.repeatTimer?.cancel()
+                c.repeatTimer = nil
+            }
+            contacts[id] = c
+            return
+        } else if case .enter = c.spec.role {
+            if !c.cellFrame.insetBy(dx: -18, dy: -18).contains(pt) {
+                c.repeatTimer?.cancel()
+                c.repeatTimer = nil
+            }
+            contacts[id] = c
+            return
         } else if case .character = c.spec.role {
             let wasPreviewing = c.isPreviewingFlick
             let prevKeyID = c.keyID
             let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
             if let smTouch = stateMachine.activeTouches[c.numericID] {
                 c.isPreviewingFlick = smTouch.previewingFlick
-                if smTouch.committedFlick {
-                    c.didFlick = true
+                if smTouch.previewingFlick || smTouch.committedFlick {
                     c.longPressWork?.cancel()
                     c.longPressWork = nil
+                    c.repeatTimer?.cancel()
+                    c.repeatTimer = nil
+                }
+                if smTouch.committedFlick {
+                    c.didFlick = true
                 }
                 if smTouch.key.id != prevKeyID, let newCell = cellByID[smTouch.key.id] {
                     let oldFrame = c.cellFrame
                     c.keyID = newCell.spec.id
                     c.spec = newCell.spec
                     c.cellFrame = newCell.frame
+                    c.repeatTimer?.cancel()
+                    c.repeatTimer = nil
                     invalidateKeyRect(oldFrame)
                     invalidateKeyRect(newCell.frame)
                     if case .character(_, _, let lbl, let shLbl, _, _, _, _) = newCell.spec.role {
@@ -1133,6 +1190,8 @@ final class OPDMultiTouchKeyView: NSView {
         if hypot(rawDx, rawDy) > 16 {
             c.longPressWork?.cancel()
             c.longPressWork = nil
+            c.repeatTimer?.cancel()
+            c.repeatTimer = nil
         }
         contacts[id] = c
     }
@@ -1155,7 +1214,7 @@ final class OPDMultiTouchKeyView: NSView {
             quickPathVisitedKeys.removeAll(keepingCapacity: true)
             if wasQP && !cancelled, let c = contacts.removeValue(forKey: id) {
                 c.longPressWork?.cancel()
-                c.repeatTimer?.invalidate()
+                c.repeatTimer?.cancel()
                 stateMachine.handleTouchCancel(touchID: c.numericID)
                 let letterKeys = engineKeyRects.filter { $0.isLetter }
                 let cands = OPDQuickPathDecoder.decode(path: pathCopy, letterKeys: letterKeys, maxResults: 3)
@@ -1172,7 +1231,7 @@ final class OPDMultiTouchKeyView: NSView {
         guard let c = contacts.removeValue(forKey: id) else { return }
         let now = CACurrentMediaTime()
         c.longPressWork?.cancel()
-        c.repeatTimer?.invalidate()
+        c.repeatTimer?.cancel()
 
         if c.isCursorDrag {
             stateMachine.handleTouchCancel(touchID: c.numericID)
@@ -1361,53 +1420,85 @@ final class OPDMultiTouchKeyView: NSView {
         needsDisplay = true
     }
 
-    // MARK: - Auto-Repeat
+    // MARK: - Auto-Repeat (DispatchSourceTimer on main queue — immune to .eventTracking RunLoop pause!)
 
-    private func scheduleBackspaceRepeat(for id: TouchContactID) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
-            var wordTickToggle = false
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] t in
-                Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
-                        t.invalidate()
-                        return
-                    }
-                    let now = CACurrentMediaTime()
-                    let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
-                    if case .emitBackspace(let wordLevel) = act, wordLevel {
-                        wordTickToggle.toggle()
-                        if wordTickToggle {
-                            self.dispatchEngineActions([act], now: now)
-                            self.soundEngine.play(.delete)
-                        }
-                    } else {
-                        self.dispatchEngineActions([act], now: now)
-                    }
+    private func startRepeatTimer(
+        for id: TouchContactID,
+        initialDelay: Double,
+        interval: Double,
+        onTick: @escaping @MainActor () -> Void
+    ) {
+        contacts[id]?.repeatTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + initialDelay, repeating: interval, leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.contacts[id] != nil else {
+                    timer.cancel()
+                    return
                 }
+                onTick()
             }
-            self.contacts[id]?.repeatTimer = timer
         }
-        contacts[id]?.longPressWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+        contacts[id]?.repeatTimer = timer
+        timer.resume()
     }
 
-    private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.contacts[id] != nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] t in
-                Task { @MainActor [weak self] in
-                    guard let self, self.contacts[id] != nil else {
-                        t.invalidate()
-                        return
-                    }
-                    self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
+    private func scheduleBackspaceRepeat(for id: TouchContactID) {
+        var wordTickToggle = false
+        startRepeatTimer(for: id, initialDelay: 0.32, interval: 0.055) { [weak self] in
+            guard let self, let c = self.contacts[id], !c.didBulkSwipeDelete else { return }
+            let now = CACurrentMediaTime()
+            let act = self.stateMachine.handleBackspaceRepeatTick(timestamp: now)
+            if case .emitBackspace(let wordLevel) = act, wordLevel {
+                wordTickToggle.toggle()
+                if wordTickToggle {
+                    self.dispatchEngineActions([act], now: now)
+                    self.soundEngine.play(.delete)
                 }
+            } else {
+                self.dispatchEngineActions([act], now: now)
+                self.soundEngine.play(.delete)
             }
-            self.contacts[id]?.repeatTimer = timer
         }
-        contacts[id]?.longPressWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+    }
+
+    private func scheduleGenericRepeat(for id: TouchContactID, usage: UInt8, initialDelay: Double = 0.32, interval: Double = 0.055) {
+        startRepeatTimer(for: id, initialDelay: initialDelay, interval: interval) { [weak self] in
+            guard let self, self.contacts[id] != nil else { return }
+            self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: usage)
+        }
+    }
+
+    private func scheduleEnterRepeat(for id: TouchContactID) {
+        startRepeatTimer(for: id, initialDelay: 0.36, interval: 0.080) { [weak self] in
+            guard let self, let c = self.contacts[id] else { return }
+            if self.stateMachine.activeTouches[c.numericID]?.committed != true {
+                self.stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
+            }
+            self.enqueueQuickTap(mods: self.effectiveAllMods(), usage: OPDHidKey.enter)
+            self.soundEngine.play(.modifier)
+        }
+    }
+
+    private func scheduleCharacterRepeat(for id: TouchContactID) {
+        startRepeatTimer(for: id, initialDelay: 0.40, interval: 0.075) { [weak self] in
+            guard let self,
+                  let c = self.contacts[id],
+                  !c.didFlick,
+                  !c.isPreviewingFlick,
+                  !c.isCursorDrag,
+                  !c.isShowingVariants,
+                  case .character(let usage, let primaryShift, _, _, _, _, _, _) = c.spec.role else { return }
+            if self.stateMachine.activeTouches[c.numericID]?.committed != true {
+                self.stateMachine.markCommitted(touchID: c.numericID, cancelledByGesture: true)
+            }
+            let needShift = primaryShift || self.isShiftVisuallyEngaged()
+            let mods = (self.modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
+            self.enqueueQuickTap(mods: mods, usage: usage)
+            self.lastCharCommitTime = CACurrentMediaTime()
+            self.soundEngine.play(.letter)
+        }
     }
 
     // MARK: - HID 6KRO Composer & Serialized Pulse Queue (Zero Overwrite / Zero Race!)
