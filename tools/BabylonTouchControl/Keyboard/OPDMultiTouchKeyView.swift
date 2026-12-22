@@ -70,12 +70,14 @@ private final class OPDDirectTouchGestureRecognizer: NSGestureRecognizer {
 
     override func touchesEnded(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .ended)
-        if keyView?.hasActiveDirectContacts == false { state = .ended }
+        let noLive = event.touches(matching: .touching, in: nil).isEmpty
+        if noLive || keyView?.hasActiveDirectContacts == false { state = .ended }
     }
 
     override func touchesCancelled(with event: NSEvent) {
         keyView?.handleDirectTouchEvent(event, phase: .cancelled)
-        if keyView?.hasActiveDirectContacts == false { state = .cancelled }
+        let noLive = event.touches(matching: .touching, in: nil).isEmpty
+        if noLive || keyView?.hasActiveDirectContacts == false { state = .cancelled }
     }
 }
 
@@ -356,6 +358,9 @@ final class OPDMultiTouchKeyView: NSView {
     private var quickTapDraining: Bool = false
 
     private var watchdogHeartbeatTimer: Timer?
+    private var mouseReleaseWatchdog: DispatchSourceTimer?
+    private var mouseUpGlobalMonitor: Any?
+    private var directTouchGR: OPDDirectTouchGestureRecognizer?
     private var symbolCache: [String: NSImage] = [:]
 
     override var isFlipped: Bool { true }
@@ -368,7 +373,9 @@ final class OPDMultiTouchKeyView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         allowedTouchTypes = [.direct]
         wantsRestingTouches = false
-        addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
+        let gr = OPDDirectTouchGestureRecognizer(keyView: self)
+        self.directTouchGR = gr
+        addGestureRecognizer(gr)
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
         syncEngineFlags()
@@ -472,6 +479,7 @@ final class OPDMultiTouchKeyView: NSView {
         quickTapQueue.removeAll()
         quickTapDraining = false
         stopHeartbeat()
+        stopMouseReleaseGuards()
         cursorTrackpadActive = false
         cursorSelectingText = false
         cursorSelectFingerID = nil
@@ -601,18 +609,111 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Direct Touch & Mouse Routing
 
+    private func pruneDirectContactsNotIn(_ liveTouching: Set<TouchContactID>, cancelled: Bool) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if let selID = cursorSelectFingerID, selID != mouseID, !liveTouching.contains(selID) {
+            cursorSelectFingerID = nil
+            cursorSelectingText = false
+            needsDisplay = true
+        }
+        let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
+        for sid in staleIDs {
+            recentlyEndedDirectIDs[sid] = CACurrentMediaTime()
+            handleContactUp(id: sid, cancelled: cancelled)
+        }
+        if liveTouching.isEmpty && !hasActiveDirectContacts, let gr = directTouchGR,
+           gr.state == .began || gr.state == .changed {
+            gr.state = cancelled ? .cancelled : .ended
+        }
+    }
+
+    func reconcileAfterPanelEvent(_ event: NSEvent) {
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        switch event.type {
+        case .leftMouseUp:
+            if isDraggingGrabber {
+                isDraggingGrabber = false
+                delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+            }
+            if contacts[mouseID] != nil {
+                handleContactUp(id: mouseID, cancelled: false)
+            }
+        case .directTouch:
+            let liveTouching = Set(event.touches(matching: .touching, in: nil).map { TouchContactID(touch: $0) })
+            pruneDirectContactsNotIn(liveTouching, cancelled: false)
+            if liveTouching.isEmpty && isDraggingGrabber && (NSEvent.pressedMouseButtons & 1) == 0 {
+                isDraggingGrabber = false
+                delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+            }
+        default:
+            break
+        }
+    }
+
+    private func startMouseReleaseGuards() {
+        if mouseUpGlobalMonitor == nil {
+            mouseUpGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let mouseID = TouchContactID(mouseToken: self.mouseContactToken)
+                    if self.isDraggingGrabber {
+                        self.isDraggingGrabber = false
+                        self.delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+                    }
+                    if self.contacts[mouseID] != nil {
+                        self.handleContactUp(id: mouseID, cancelled: false)
+                    }
+                }
+            }
+        }
+        if mouseReleaseWatchdog == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + 0.05, repeating: 0.05, leeway: .milliseconds(10))
+            timer.setEventHandler { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let mouseID = TouchContactID(mouseToken: self.mouseContactToken)
+                    if self.contacts[mouseID] == nil && !self.isDraggingGrabber {
+                        self.stopMouseReleaseGuards()
+                        return
+                    }
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        if self.isDraggingGrabber {
+                            self.isDraggingGrabber = false
+                            self.delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+                        }
+                        if self.contacts[mouseID] != nil {
+                            self.handleContactUp(id: mouseID, cancelled: false)
+                        }
+                        self.stopMouseReleaseGuards()
+                    }
+                }
+            }
+            mouseReleaseWatchdog = timer
+            timer.resume()
+        }
+    }
+
+    private func stopMouseReleaseGuards() {
+        if let m = mouseUpGlobalMonitor {
+            NSEvent.removeMonitor(m)
+            mouseUpGlobalMonitor = nil
+        }
+        mouseReleaseWatchdog?.cancel()
+        mouseReleaseWatchdog = nil
+    }
+
     func handleDirectTouchEvent(_ event: NSEvent, phase: NSTouch.Phase) {
         let now = CACurrentMediaTime()
         lastDirectTouchTime = now
         lastDirectGRTime = now
 
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        if phase == .began {
-            let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
-            let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
-            for sid in staleIDs {
-                handleContactUp(id: sid, cancelled: false)
-            }
+        let liveTouching = Set(event.touches(matching: .touching, in: nil).map { TouchContactID(touch: $0) })
+
+        // Deduplicate synthesized mouseDown for the same physical finger landing via direct touch.
+        if phase == .began, let mc = contacts[mouseID], (now - mc.downTime) < 0.15 {
+            handleContactUp(id: mouseID, cancelled: true)
         }
 
         if !recentlyEndedDirectIDs.isEmpty {
@@ -634,7 +735,13 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
-        for t in event.touches(matching: phase, in: self) {
+        // For .ended/.cancelled, query `in: nil` so fingers that drifted slightly outside `self`
+        // (e.g. top-row upward flick or right-edge Backspace) never miss their lift event!
+        let matchedTouches = (phase == .ended || phase == .cancelled)
+            ? event.touches(matching: phase, in: nil)
+            : event.touches(matching: phase, in: self)
+
+        for t in matchedTouches {
             let pt = t.location(in: self)
             let tid = TouchContactID(touch: t)
             switch phase {
@@ -669,7 +776,7 @@ final class OPDMultiTouchKeyView: NSView {
                     continue
                 }
                 // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
-                if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
+                if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil && bounds.insetBy(dx: -8, dy: -8).contains(pt) {
                     handleContactDown(id: tid, at: pt, source: "directGR-end-began")
                 }
                 recentlyEndedDirectIDs[tid] = now
@@ -678,19 +785,27 @@ final class OPDMultiTouchKeyView: NSView {
                 break
             }
         }
+
+        // Authoritative reconciliation on EVERY phase: any direct contact no longer in liveTouching has lifted.
+        pruneDirectContactsNotIn(liveTouching, cancelled: phase == .cancelled)
     }
 
     override func mouseDown(with event: NSEvent) {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
+        if hasActiveDirectContacts { return }
         if !contacts.isEmpty && contacts[mouseID] == nil { return }
-        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
+        if (CACurrentMediaTime() - lastDirectTouchTime) < 0.25 { return }
         let pt = convert(event.locationInWindow, from: nil)
         if isCompactFloating && grabberRect.contains(pt) {
             isDraggingGrabber = true
             grabberLastScreenPt = NSEvent.mouseLocation
+            startMouseReleaseGuards()
             return
         }
         handleContactDown(id: mouseID, at: pt, source: "mouse")
+        if contacts[mouseID] != nil {
+            startMouseReleaseGuards()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -710,16 +825,25 @@ final class OPDMultiTouchKeyView: NSView {
         if isDraggingGrabber {
             isDraggingGrabber = false
             delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+            stopMouseReleaseGuards()
             return
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        if contacts[mouseID] == nil { return }
+        if contacts[mouseID] == nil {
+            stopMouseReleaseGuards()
+            return
+        }
         handleContactUp(id: mouseID, cancelled: false)
+        stopMouseReleaseGuards()
     }
 
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
     private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+        // Never overwrite an active contact without cancelling its timers/state first.
+        if contacts[id] != nil {
+            handleContactUp(id: id, cancelled: true)
+        }
         if cursorTrackpadActive {
             cursorSelectingText = true
             cursorSelectFingerID = id
@@ -1229,6 +1353,13 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         guard let c = contacts.removeValue(forKey: id) else { return }
+        if debugTouchLogging {
+            opdKbdPerfLog(String(format: "[kbd-touch] up key=%@ cancelled=%d rem=%d",
+                                 c.keyID, cancelled ? 1 : 0, contacts.count))
+        }
+        if id == TouchContactID(mouseToken: mouseContactToken) {
+            stopMouseReleaseGuards()
+        }
         let now = CACurrentMediaTime()
         c.longPressWork?.cancel()
         c.repeatTimer?.cancel()
@@ -1429,12 +1560,19 @@ final class OPDMultiTouchKeyView: NSView {
         onTick: @escaping @MainActor () -> Void
     ) {
         contacts[id]?.repeatTimer?.cancel()
+        guard let expectedNumericID = contacts[id]?.numericID else { return }
+        let mouseID = TouchContactID(mouseToken: mouseContactToken)
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + initialDelay, repeating: interval, leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.contacts[id] != nil else {
+                guard let self, self.contacts[id]?.numericID == expectedNumericID else {
                     timer.cancel()
+                    return
+                }
+                if id == mouseID && (NSEvent.pressedMouseButtons & 1) == 0 {
+                    timer.cancel()
+                    self.handleContactUp(id: id, cancelled: false)
                     return
                 }
                 onTick()

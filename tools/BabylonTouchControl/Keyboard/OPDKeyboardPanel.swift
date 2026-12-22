@@ -180,10 +180,11 @@ final class OPDNonActivatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     var debugEventLogging: Bool = false
+    var onEventObserved: ((NSEvent) -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
+        let t = event.type
         if debugEventLogging {
-            let t = event.type
             if t == .directTouch || t == .leftMouseDown || t == .leftMouseUp || t == .gesture || t == .beginGesture || t == .endGesture {
                 let nTouches = (t == .directTouch || t == .gesture) ? event.allTouches().count : 0
                 opdKbdPerfLog(String(format: "[kbd-evt] type=%lu touches=%d pt=(%.1f,%.1f)",
@@ -191,6 +192,9 @@ final class OPDNonActivatingPanel: NSPanel {
             }
         }
         super.sendEvent(event)
+        if t == .directTouch || t == .leftMouseUp {
+            onEventObserved?(event)
+        }
     }
 }
 
@@ -1120,6 +1124,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         container.addSubview(keyView)
         container.addSubview(candidateGridView)
         panel.contentView = container
+        panel.onEventObserved = { [weak keyView] event in
+            keyView?.reconcileAfterPanelEvent(event)
+        }
 
         // Pre-warmed single reused Key Callout panel (ignoresMouseEvents, zero SwiftUI overhead)
         let calloutRect = NSRect(x: 0, y: 0, width: 62, height: 64)

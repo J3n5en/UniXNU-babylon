@@ -7,6 +7,8 @@
 
 #import "OPDHidBridge.h"
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOMessage.h>
@@ -246,9 +248,10 @@ static NSString *const kRotStateFilePath    = @"/tmp/babylon_display_rot.txt";
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
 
-    // CGEvent fallback held-key tracker (accessed strictly on _hidIoQueue)
+    // CGEvent / kernel HID held-key tracker (accessed strictly on _hidIoQueue)
     uint8_t  _cgHeldMods;
     uint8_t  _cgHeldKeys[opd2515_kbd::kKbdMaxKeys];
+    BOOL     _hidKbdActive;
 }
 
 static void onServiceInterest(void *refcon, io_service_t service, uint32_t messageType, void *messageArgument) {
@@ -337,6 +340,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _extKbdSet = [NSMutableSet set];
         _cgHeldMods = 0;
         memset(_cgHeldKeys, 0, sizeof(_cgHeldKeys));
+        _hidKbdActive = YES;
     }
     return self;
 }
@@ -1164,19 +1168,82 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count {
-    if (_ctrlDev) {
-        uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
-        opd2515_kbd::encodeKbdSetKeyState(mods, keys, count, pkt);
-        return [self sendKbdInjectPacket:pkt];
-    }
     uint8_t norm[opd2515_kbd::kKbdMaxKeys] = {0};
     opd2515_kbd::normalizeKeyArray(keys, count, norm);
+
+    // Submitting Keyboard Report ID 1 on the combined Built-In NativeHidInput device while a
+    // direct-touch finger is still down (Backspace tap, key auto-repeat, 2-thumb rollover)
+    // triggers macOS's 200 ms typing-palm suppression, swallowing touchesEnded and wedging the
+    // key pressed. Prefer CGEventPost(kCGHIDEventTap) in normal contexts and reserve kernel
+    // HID injection for Secure Event Input (password fields), CapsLock, or unmapped usages.
+    BOOL canUseCG = (!IsSecureEventInputEnabled() && AXIsProcessTrusted());
+    if (canUseCG) {
+        for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys; ++i) {
+            if (norm[i] != 0 && (norm[i] == 0x39 || hidUsageToCGKeyCode(norm[i]) < 0)) {
+                canUseCG = NO;
+                break;
+            }
+        }
+    }
+
     NSData *keyData = [NSData dataWithBytes:norm length:sizeof(norm)];
+    IOHIDDeviceRef dev = _ctrlDev;
+    if (dev) CFRetain(dev);
     __weak __typeof__(self) weakSelf = self;
+    if (canUseCG || !dev) {
+        dispatch_async(_hidIoQueue, ^{
+            OPDTouchBridge *s = weakSelf;
+            if (s) {
+                if (s->_hidKbdActive && dev) {
+                    uint8_t clr[opd2515_kbd::kKbdInjectReportLen] = {0};
+                    opd2515_kbd::encodeKbdClearAll(clr);
+                    IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                                       opd2515_kbd::kKbdInjectReportId,
+                                                       clr, opd2515_kbd::kKbdInjectReportLen);
+                    if (rc != kIOReturnSuccess) {
+                        (void)IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                                   opd2515_kbd::kKbdInjectReportId,
+                                                   clr + 1, opd2515_kbd::kKbdInjectReportLen - 1);
+                    }
+                    s->_hidKbdActive = NO;
+                }
+                [s emitCGKeyDiffWithMods:mods keys:(const uint8_t *)keyData.bytes];
+            }
+            if (dev) CFRelease(dev);
+        });
+        return YES;
+    }
+
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdSetKeyState(mods, norm, opd2515_kbd::kKbdMaxKeys, pkt);
+    NSData *pktData = [NSData dataWithBytes:pkt length:sizeof(pkt)];
+    BOOL hasAny = (mods != 0);
+    for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys && !hasAny; ++i) {
+        if (norm[i] != 0) hasAny = YES;
+    }
     dispatch_async(_hidIoQueue, ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
-        [s emitCGKeyDiffWithMods:mods keys:(const uint8_t *)keyData.bytes];
+        if (s) {
+            BOOL cgActive = (s->_cgHeldMods != 0);
+            for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys && !cgActive; ++i) {
+                if (s->_cgHeldKeys[i] != 0) cgActive = YES;
+            }
+            if (cgActive) {
+                uint8_t zero[opd2515_kbd::kKbdMaxKeys] = {0};
+                [s emitCGKeyDiffWithMods:0 keys:zero];
+            }
+            const uint8_t *bytes = (const uint8_t *)pktData.bytes;
+            IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                               opd2515_kbd::kKbdInjectReportId,
+                                               bytes, opd2515_kbd::kKbdInjectReportLen);
+            if (rc != kIOReturnSuccess) {
+                (void)IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                           opd2515_kbd::kKbdInjectReportId,
+                                           bytes + 1, opd2515_kbd::kKbdInjectReportLen - 1);
+            }
+            s->_hidKbdActive = hasAny;
+        }
+        CFRelease(dev);
     });
     return YES;
 }
@@ -1204,17 +1271,35 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (BOOL)clearAllKeys {
-    if (_ctrlDev) {
-        uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
-        opd2515_kbd::encodeKbdClearAll(pkt);
-        return [self sendKbdInjectPacket:pkt];
-    }
+    IOHIDDeviceRef dev = _ctrlDev;
+    if (dev) CFRetain(dev);
     __weak __typeof__(self) weakSelf = self;
     dispatch_async(_hidIoQueue, ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
-        uint8_t zeroKeys[opd2515_kbd::kKbdMaxKeys] = {0};
-        [s emitCGKeyDiffWithMods:0 keys:zeroKeys];
+        if (s) {
+            BOOL cgActive = (s->_cgHeldMods != 0);
+            for (uint32_t i = 0; i < opd2515_kbd::kKbdMaxKeys && !cgActive; ++i) {
+                if (s->_cgHeldKeys[i] != 0) cgActive = YES;
+            }
+            if (cgActive) {
+                uint8_t zeroKeys[opd2515_kbd::kKbdMaxKeys] = {0};
+                [s emitCGKeyDiffWithMods:0 keys:zeroKeys];
+            }
+            if (s->_hidKbdActive && dev) {
+                uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+                opd2515_kbd::encodeKbdClearAll(pkt);
+                IOReturn rc = IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                                   opd2515_kbd::kKbdInjectReportId,
+                                                   pkt, opd2515_kbd::kKbdInjectReportLen);
+                if (rc != kIOReturnSuccess) {
+                    (void)IOHIDDeviceSetReport(dev, kIOHIDReportTypeFeature,
+                                               opd2515_kbd::kKbdInjectReportId,
+                                               pkt + 1, opd2515_kbd::kKbdInjectReportLen - 1);
+                }
+                s->_hidKbdActive = NO;
+            }
+        }
+        if (dev) CFRelease(dev);
     });
     return YES;
 }
