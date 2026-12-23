@@ -158,7 +158,7 @@ void sheng_qrtr_start(void)
     }
     __atomic_store_n(&gQrtrReady, 1u, __ATOMIC_RELEASE);
     IORecursiveLockUnlock(lock);
-    gChannel = sheng_adsp_channel("IPCRTR", 4096, 8, 0, &client, NULL);
+    gChannel = sheng_adsp_channel("IPCRTR", 4096, 24, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
 

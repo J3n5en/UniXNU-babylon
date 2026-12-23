@@ -78,6 +78,8 @@ static CGError callConfigureDisplayEnabled(CGDisplayConfigRef cfg, CGDirectDispl
     return fn(cfg, display, enabled);
 }
 
+static BOOL isBabylonPhysicalOuterDisplay(CGDirectDisplayID d);
+
 static void findBabylonDisplays(CGDirectDisplayID *innerOut, CGDirectDisplayID *outerOut) {
     CGDirectDisplayID ids[8];
     uint32_t cnt = 0;
@@ -85,7 +87,7 @@ static void findBabylonDisplays(CGDirectDisplayID *innerOut, CGDirectDisplayID *
     if (CGGetOnlineDisplayList(8, ids, &cnt) == kCGErrorSuccess) {
         for (uint32_t i = 0; i < cnt; ++i) {
             if (CGDisplayIsBuiltin(ids[i])) inner = ids[i];
-            else outer = ids[i];
+            else if (isBabylonPhysicalOuterDisplay(ids[i])) outer = ids[i];
         }
     }
     if (innerOut) *innerOut = inner;
@@ -1213,22 +1215,68 @@ static BOOL setDisplayRefreshRateForSession(int32_t targetHz) {
     s.awdlActive = [self readAwdlActive];
 }
 
+static BOOL readKernelOledBrightness(float *outBrightness) {
+    int32_t lvl = -1;
+    if (!readSysctlIntExact("kern.unixnu_babylon_brightness", &lvl) || lvl < 0) return NO;
+    if (lvl > 2047) lvl = 2047;
+    float norm = 0.05f;
+    if (lvl <= 0) {
+        norm = 0.0f;
+    } else if (lvl <= 228) {
+        norm = 0.05f;
+    } else {
+        norm = 0.05f + 0.95f * (float)(lvl - 228) / (2047.0f - 228.0f);
+    }
+    if (outBrightness) *outBrightness = fminf(fmaxf(norm, 0.0f), 1.0f);
+    return YES;
+}
+
+static BOOL writeKernelOledBrightness(float brightness) {
+    float clamped = fminf(fmaxf(brightness, 0.05f), 1.0f);
+    int32_t lvl = 228 + (int32_t)lroundf(((clamped - 0.05f) / 0.95f) * (2047.0f - 228.0f));
+    if (lvl < 228) lvl = 228;
+    if (lvl > 2047) lvl = 2047;
+    return sysctlbyname("kern.unixnu_babylon_brightness", NULL, NULL, &lvl, sizeof(lvl)) == 0;
+}
+
 - (BOOL)readDisplayBrightness:(float *)outBrightness {
+    CGDirectDisplayID mainDisp = CGMainDisplayID();
+    if (CGDisplayIsBuiltin(mainDisp)) {
+        DSGetBrightnessFn getFn = NULL;
+        resolveDisplayServicesBrightness(&getFn, NULL);
+        if (getFn) {
+            float b = 0.5f;
+            if (getFn(mainDisp, &b) == 0) {
+                if (outBrightness) *outBrightness = fminf(fmaxf(b, 0.0f), 1.0f);
+                return YES;
+            }
+        }
+    }
+    if (readKernelOledBrightness(outBrightness)) return YES;
     DSGetBrightnessFn getFn = NULL;
     resolveDisplayServicesBrightness(&getFn, NULL);
     if (!getFn) return NO;
     float b = 0.5f;
-    if (getFn(CGMainDisplayID(), &b) != 0) return NO;
+    if (getFn(mainDisp, &b) != 0) return NO;
     if (outBrightness) *outBrightness = fminf(fmaxf(b, 0.0f), 1.0f);
     return YES;
 }
 
 - (BOOL)setDisplayBrightness:(float)brightness {
+    float clamped = fminf(fmaxf(brightness, 0.05f), 1.0f);
+    CGDirectDisplayID mainDisp = CGMainDisplayID();
+    if (CGDisplayIsBuiltin(mainDisp)) {
+        DSSetBrightnessFn setFn = NULL;
+        resolveDisplayServicesBrightness(NULL, &setFn);
+        if (setFn && setFn(mainDisp, clamped) == 0) {
+            return YES;
+        }
+    }
+    if (writeKernelOledBrightness(clamped)) return YES;
     DSSetBrightnessFn setFn = NULL;
     resolveDisplayServicesBrightness(NULL, &setFn);
     if (!setFn) return NO;
-    float clamped = fminf(fmaxf(brightness, 0.05f), 1.0f);
-    return setFn(CGMainDisplayID(), clamped) == 0;
+    return setFn(mainDisp, clamped) == 0;
 }
 
 - (BOOL)readNativeAutoBrightnessEnabled:(nullable BOOL *)outEnabled {

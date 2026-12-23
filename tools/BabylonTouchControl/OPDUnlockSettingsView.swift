@@ -121,6 +121,18 @@ final class OPDUnlockDaemonClient {
         guard let h = loginFrameworkHandle, let ptr = dlsym(h, "SACLockScreenImmediate") else { return nil }
         return unsafeBitCast(ptr, to: SACVoidFn.self)
     }()
+    typealias MKBIntFn = @convention(c) () -> Int32
+    private static let mkbFrameworkHandle: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag", RTLD_LAZY)
+    private static let mkbScreenLockEnabledFn: MKBIntFn? = {
+        guard let h = mkbFrameworkHandle, let ptr = dlsym(h, "MKBScreenLockEnabled") else { return nil }
+        return unsafeBitCast(ptr, to: MKBIntFn.self)
+    }()
+
+    static func isMkbScreenLockEnabled() -> Bool {
+        guard let fn = mkbScreenLockEnabledFn else { return true }
+        return fn() != 0
+    }
 
     static func setCachedAuthDBEnabled(_ enabled: Bool) {
         cacheLock.lock()
@@ -197,6 +209,10 @@ final class OPDUnlockDaemonClient {
     }
 
     static func noteScreensDidWake(source: String = "screens_did_wake", beforeSwitch: (@MainActor () -> Void)? = nil) {
+        if !isMkbScreenLockEnabled() {
+            resetLockSwitchLatch(source: "\(source)_screenlock_off")
+            return
+        }
         let lockedOnConsole = isSessionOnConsole() && isSessionScreenLocked()
         let now = CACurrentMediaTime()
         cacheLock.lock()
@@ -339,10 +355,12 @@ final class OPDUnlockDaemonClient {
         }
 
         // Final re-verification right before switching sessions.
-        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 || !isSessionOnConsole() || !isSessionScreenLocked() {
+        if !isMkbScreenLockEnabled() || CGDisplayIsAsleep(CGMainDisplayID()) != 0 || !isSessionOnConsole() || !isSessionScreenLocked() {
             cacheLock.lock()
             if wakeGeneration == expectedGen {
+                pendingSwitchOnWake = false
                 wakePollScheduled = false
+                pendingBeforeSwitch = nil
             }
             cacheLock.unlock()
             return
@@ -451,6 +469,10 @@ final class OPDUnlockDaemonClient {
     // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
     static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
         guard isSessionOnConsole() else { return }
+        if source != "ctrl_cmd_q" && !isMkbScreenLockEnabled() {
+            resetLockSwitchLatch(source: "\(source)_screenlock_off")
+            return
+        }
         let wasCached = getCachedAuthDBEnabled() != nil
         let enabled: Bool
         if let cached = getCachedAuthDBEnabled() {

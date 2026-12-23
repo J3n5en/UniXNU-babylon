@@ -196,6 +196,77 @@ bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[409
     if (!keybag_data_ready() || !slotData || slotIndex > 1u) return false;
     return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
 }
+static constexpr char kAksConfigPath[] = "/private/var/.unixnu-aks-config-v1";
+static constexpr uint32_t kAksConfigMagic = 0x47435855u;  // 'UXCG' little-endian
+bool native_aks_config_read_gp(uint32_t *gpOut) {
+    if (!gpOut || !keybag_data_ready()) return false;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = nullptr;
+    int err = vnode_open(kAksConfigPath, FREAD | O_NONBLOCK, 0, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
+    if (err == ENOENT) {
+        *gpOut = 0;
+        return true;
+    }
+    if (err) return false;
+    vnode_t dev = vfs_devvp(vnode_mount(vp));
+    const bool devOk = dev && vnode_specrdev(dev) == native_owner_data_device && vnode_vtype(vp) == VREG;
+    if (dev) vnode_put(dev);
+    uint8_t raw[8] = {};
+    int resid = 0;
+    if (devOk) {
+        err = vn_rdwr(UIO_READ, vp, reinterpret_cast<char *>(raw), sizeof raw, 0,
+                      UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+    } else {
+        err = EXDEV;
+    }
+    (void)vnode_close(vp, FREAD, ctx);
+    if (err || resid != 0) return false;
+    const uint32_t magic = static_cast<uint32_t>(raw[0]) | (static_cast<uint32_t>(raw[1]) << 8) |
+                           (static_cast<uint32_t>(raw[2]) << 16) | (static_cast<uint32_t>(raw[3]) << 24);
+    const uint32_t gp = static_cast<uint32_t>(raw[4]) | (static_cast<uint32_t>(raw[5]) << 8) |
+                        (static_cast<uint32_t>(raw[6]) << 16) | (static_cast<uint32_t>(raw[7]) << 24);
+    if (magic != kAksConfigMagic || gp > 0x7fffffffu) return false;
+    *gpOut = gp;
+    return true;
+}
+bool native_aks_config_write_gp(uint32_t gp) {
+    if (!keybag_data_ready() || gp > 0x7fffffffu) return false;
+    vfs_context_t ctx = vfs_context_kernel();
+    vnode_t vp = nullptr;
+    int err = vnode_open(kAksConfigPath, FWRITE | FREAD | O_NONBLOCK, 0, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
+    if (err == ENOENT) {
+        err = vnode_open(kAksConfigPath, FWRITE | FREAD | O_CREAT | O_EXCL | O_NONBLOCK, 0600,
+                         VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
+        if (err == EEXIST) {
+            err = vnode_open(kAksConfigPath, FWRITE | FREAD | O_NONBLOCK, 0, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
+        }
+    }
+    if (err) return false;
+    vnode_t dev = vfs_devvp(vnode_mount(vp));
+    const bool devOk = dev && vnode_specrdev(dev) == native_owner_data_device && vnode_vtype(vp) == VREG;
+    if (dev) vnode_put(dev);
+    uint8_t raw[8] = {
+        static_cast<uint8_t>(kAksConfigMagic & 0xffu),
+        static_cast<uint8_t>((kAksConfigMagic >> 8) & 0xffu),
+        static_cast<uint8_t>((kAksConfigMagic >> 16) & 0xffu),
+        static_cast<uint8_t>((kAksConfigMagic >> 24) & 0xffu),
+        static_cast<uint8_t>(gp & 0xffu),
+        static_cast<uint8_t>((gp >> 8) & 0xffu),
+        static_cast<uint8_t>((gp >> 16) & 0xffu),
+        static_cast<uint8_t>((gp >> 24) & 0xffu),
+    };
+    int resid = 0;
+    if (devOk) {
+        err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(raw), sizeof raw, 0,
+                      UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        if (!err && resid != 0) err = EIO;
+        if (!err) err = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+    } else {
+        err = EXDEV;
+    }
+    int closeErr = vnode_close(vp, FWRITE | FREAD, ctx);
+    return !err && !closeErr;
+}
 static void native_aks_keybag_try_load(void) {
     static volatile uint32_t gKeybagLoaded = 0;
     if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0) return;

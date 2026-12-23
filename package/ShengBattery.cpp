@@ -52,6 +52,13 @@ extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+// The Type-C Alt-Mode owner (32780) shares PMIC_RTR_ADSP_APPS when DisplayPort bring-up is enabled (dp=1..3).
+extern "C" uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));
+extern "C" uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
+extern "C" bool sheng_dp_altmode_is_acked(void) __attribute__((weak_import));
+extern "C" void sheng_dp_altmode_note_sent(uint32_t) __attribute__((weak_import));
+extern "C" void sheng_dp_altmode_reset_link(void) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
@@ -77,7 +84,10 @@ namespace {
 // The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
-constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+volatile uint32_t gPanReenablePending = 0;
+constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560,
+                   kDefaultUcsiDelayMs = 100, kPanInitialDelayMs = 20, kPanRetryDelayMs = 1000,
+                   kPanMaxAttempts = 5;
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 void chargeRandom(void *bytes, uint32_t count) {read_random(bytes, count);}
 void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
@@ -123,11 +133,14 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t pdIclMax = SHENG_BATTMGR_PD_ICL_MAX_UA;
     ShengAdspChannel *channel = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
+    IOTimerEventSource *panTimer = nullptr;
     uint8_t ucsiOut[kMessage];
-    // Diagnosis (boot argument ucsi-delay, seconds): the first UCSI command (PPM_RESET) waits this long after the channel came up, so the
-    // charger rows before it show what the port was doing without the reset.
-    uint32_t ucsiDelayMs = 0;
+    // Brief delay before UCSI start (default 100 ms, overridable via ucsi-delay in seconds) so
+    // ALTMODE_PAN_EN (20 ms, matching altmode-glink.c) goes out ahead of UCSI PPM_RESET.
+    uint32_t ucsiDelayMs = kDefaultUcsiDelayMs;
     bool ucsiPending = false;
+    bool panAcked = false;
+    uint32_t panAttempts = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
@@ -176,6 +189,25 @@ class ShengBattery : public IOPMPowerSource {
             return;
         }
         if (self && self->wasUp && qcom_ucsi_tick) self->ucsiSend(qcom_ucsi_tick(self->ucsiOut));
+    }
+    static void panAction(OSObject *owner, IOTimerEventSource *sender) {
+        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+        if (!self || !self->wasUp || !self->channel || !sheng_dp_altmode_start) return;
+        if (self->panAttempts > 0 && sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
+            self->panAcked = true;
+            return;
+        }
+        if (self->panAttempts >= kPanMaxAttempts) return;
+        const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
+        if (!n || n > kMessage) return;
+        if (sheng_adsp_send(self->channel, self->ucsiOut, n) == 0) {
+            const uint32_t retries = self->panAttempts;
+            self->panAttempts++;
+            if (sheng_dp_altmode_note_sent) sheng_dp_altmode_note_sent(retries);
+            if (self->panAttempts < kPanMaxAttempts) sender->setTimeoutMS(kPanRetryDelayMs);
+        } else {
+            sender->setTimeoutMS(500);
+        }
     }
 
     static void dspState(void *context, int up) {
@@ -266,8 +298,14 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n && !(babylon_usb_otg_is_active && babylon_usb_otg_is_active())) {
             if (auth.state == ChargeHostRole) {
-                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
+                // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
+                if (&sheng_dp_is_active && sheng_dp_is_active()) {
+                    auth.host_ready = -16;
+                } else {
+                    auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
+                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
@@ -575,6 +613,12 @@ class ShengBattery : public IOPMPowerSource {
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
+                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
+                if (self->panTimer) self->panTimer->cancelTimeout();
+                self->ucsiPending = false;
+                self->panAcked = false;
+                self->panAttempts = 0;
+                if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -600,6 +644,11 @@ class ShengBattery : public IOPMPowerSource {
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
+                if (sheng_dp_altmode_start && self->panTimer) {
+                    self->panAcked = false;
+                    self->panAttempts = 0;
+                    self->panTimer->setTimeoutMS(kPanInitialDelayMs);
+                }
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
                 sheng_battmgr_refresh(&self->bm, 1);
@@ -609,6 +658,12 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
+                if (self->panTimer) self->panTimer->cancelTimeout();
+                self->ucsiPending = false;
+                self->panAcked = false;
+                self->panAttempts = 0;
+                if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
@@ -624,6 +679,10 @@ class ShengBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             if (self->wasUp) {
                 sheng_charge_auth_wake(&self->auth, chargeNowMs());
+                if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
+                    self->panAttempts = 0;
+                    self->panTimer->setTimeoutMS(kPanInitialDelayMs);
+                }
                 self->syncChargeLimit();
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->observeCable();
@@ -632,6 +691,13 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
 #endif
+        if (__atomic_exchange_n(&gPanReenablePending, 0u, __ATOMIC_ACQ_REL)) {
+            if (self->wasUp && sheng_dp_altmode_start && self->panTimer) {
+                self->panAcked = false;
+                self->panAttempts = 0;
+                self->panTimer->setTimeoutMS(20);
+            }
+        }
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
         if (self->wasUp) {
             if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
@@ -655,6 +721,17 @@ class ShengBattery : public IOPMPowerSource {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
                 self->observeCable();
                 self->pump();
+                continue;
+            }
+            if (sheng_dp_altmode_receive && length >= 4 &&
+                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {
+                const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);
+                if (sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
+                    self->panAcked = true;
+                    if (self->panTimer) self->panTimer->cancelTimeout();
+                }
+                if (reply && reply <= kMessage && self->channel)
+                    sheng_adsp_send(self->channel, self->ucsiOut, reply);
                 continue;
             }
             const int penResult = pen_power_receive(&self->penPower, data, length, chargeNowMs());
@@ -740,13 +817,15 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &ShengBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
+        panTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::panAction);
         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
         acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
         if (penEnabled) penTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::penTick);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer || !acDebounceTimer ||
+        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !panTimer || !authTimer || !acDebounceTimer ||
             loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
-            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess ||
+            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(panTimer) != kIOReturnSuccess ||
+            loop->addEventSource(authTimer) != kIOReturnSuccess ||
             loop->addEventSource(acDebounceTimer) != kIOReturnSuccess)
             return false;
         if (penEnabled && (!penTimer || loop->addEventSource(penTimer) != kIOReturnSuccess)) return false;
@@ -791,6 +870,13 @@ extern "C" void sheng_battery_keyboard_attached(int attached) {
 
 // Nonblocking poke when kern.unixnu_charge_limit changes at runtime so the work loop evaluates immediately.
 extern "C" void sheng_battery_charge_limit_refresh(void) {
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Nonblocking poke from ShengDp (kern.unixnu_dp_ctrl=1) to re-send ALTMODE_PAN_EN over PMIC GLINK.
+extern "C" void sheng_battery_pan_reenable(void) {
+    __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
 }

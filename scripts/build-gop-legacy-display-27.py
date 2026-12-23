@@ -252,6 +252,7 @@ for i, (name, word) in enumerate(compiled):
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
             f'Slot {i} ({name}) signed with IA, address diversity and the original diversity {slots[i][1]:#x}')
 family = range(*(int(x, 16) for x in abi['family_text'])) if 'family_text' in abi else range(0xfffffe000a27c000, 0xfffffe000a29a000)
+legacy_family = family
 bindings = {name: int(va, 16) + slide for name, va in abi['bindings'].items()}
 owned, native = [], []
 for i, (name, _) in enumerate(compiled):
@@ -637,7 +638,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ('-Oz',)), ('BabylonSensors', ('-Oz',)), ('BabylonModem', ('-Oz',)), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
-                    ('ShengDpu9Backend', dpu9_extra),
+                    ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ('-Oz',)),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
                     ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
@@ -766,10 +767,15 @@ xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
 xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
 xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
               {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
+# QcomDwc3 services the secondary interrupters itself when the layout names these methods.
+xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= {m['name'] for m in xhci_methods.values()}
 xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
 #pragma once
 #include <IOKit/IOService.h>
+class IOInterruptEventSource;
 '''
+if xhci_has_intr_hooks:
+    xhci_header += '#define QCOM_DWC3_HAS_XHCI_INTR_HOOKS 1\n'
 for slot, macro in xhci_names.items():
     xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
 xhci_header += f'''class AppleUSBXHCI : public IOService {{
@@ -1033,6 +1039,56 @@ if MACOS:
     input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
                       AES_OUT / 'FairPlayIdentity.o']
     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
+    # macOS: external USB-C DP IOMobileFramebufferLegacy subclass (/arm-io/dispext0, gated behind boot-arg dp=3).
+    # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
+    ext_obj = OUT / 'ShengExternalDisplay.o'
+    compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
+                ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
+    ext_raw = ext_obj.read_bytes()
+    ext_found = object_symbols(ext_raw)
+    ext_vt = '__ZTV20ShengExternalDisplay'
+    ext_own = ('__ZN20ShengExternalDisplay', '__ZNK20ShengExternalDisplay')
+    ext_entries = object_vtable(ext_raw, ext_found, ext_vt, len(slots) + 1)
+    require(all(ext_entries[:len(slots)]) and not ext_entries[len(slots)],
+            f'{ext_vt}: exact {len(slots)}-entry IOMobileFramebufferLegacy vtable')
+    ext_owned = []
+    ext_extra = {}
+    for i, (name, word) in enumerate(ext_entries[:len(slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+                f'{ext_vt} slot {i} ({name}) signed with IA, address diversity and original diversity {slots[i][1]:#x}')
+        if name.startswith(ext_own):
+            ext_owned.append(i)
+        elif '25IOMobileFramebufferLegacy' in name:
+            require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
+            target_va = slots[i][0] + slide
+            if name in bindings:
+                require(bindings[name] == target_va,
+                        f'{ext_vt} slot {i} ({name}) bound in original-bindings.S')
+            else:
+                require(ext_extra.setdefault(name, target_va) == target_va,
+                        f'{ext_vt} slot {i} ({name}) consistent extra binding')
+        else:
+            require(i < BASE and slots[i][0] not in legacy_family,
+                    f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
+    require(pure <= set(ext_owned), f'{ext_vt}: every original abstract slot is implemented')
+    ext_undef = {n for n, _, k in ext_found if k == 1 and 'IOMobileFramebufferLegacy' in n}
+    require(ext_undef <= (set(bindings) | set(ext_extra)),
+            f'{ext_vt}: every original-class import is bound: ' + ', '.join(sorted(ext_undef - set(bindings) - set(ext_extra))))
+    if ext_extra:
+        ext_text, ext_addrs = '.text\n.p2align 2\n', ''
+        for name, va in sorted(ext_extra.items()):
+            ext_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            ext_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+        (OUT / 'ext-bindings.S').write_text(ext_text)
+        (OUT / 'ext-addresses.S').write_text(ext_addrs)
+        for stem in ('ext-bindings', 'ext-addresses'):
+            run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / (stem + '.S'), '-o', OUT / (stem + '.o')])
+        input_objects += [OUT / 'ext-bindings.o', OUT / 'ext-addresses.o']
+    ext_late = OUT / 'ShengExternalDisplay.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
+    input_objects.append(ext_late)
+    print(f'ExternalDisplay: {len(ext_owned)} owned, {len(ext_extra)} extra bindings, {ext_vt} matches all {len(slots)} original diversities')
 HAS_BABYLON_UVC = False
 if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/BabylonVirtualUvc.cpp').exists():
     import importlib.util
@@ -1086,7 +1142,8 @@ for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
-            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c',
+            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
+            'ShengBattery.cpp', 'ShengBattmgr.c',
             'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h',
             'BabylonCamera.cpp', 'BabylonCameraAbi.h', 'BabylonCamCci.h', 'BabylonCamCore.h', 'BabylonCamL3.h', 'BabylonCamPower.h', 'BabylonCamSensors.h',
@@ -1111,6 +1168,7 @@ if MACOS:
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
+                KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json'),
                 KITS / 'BabylonAlsService.cpp',
                 Path(__file__).resolve().with_name(f'hid-eventservice-{BUILD}.json')]

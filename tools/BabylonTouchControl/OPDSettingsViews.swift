@@ -504,6 +504,36 @@ struct OPDDisplaySensorsSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label(telemetry.displayMode == 1 ? "外屏亮度（直控 OLED）" : "屏幕亮度（内/外屏通用）",
+                              systemImage: "sun.max.fill")
+                        Spacer()
+                        Text("\(Int(round(telemetry.displayBrightness * 100)))%")
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Image(systemName: "sun.min")
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { telemetry.displayBrightness },
+                                set: { telemetry.setDisplayBrightness($0, editing: true) }
+                            ),
+                            in: 0.05...1.0,
+                            onEditingChanged: { editing in
+                                telemetry.setDisplayBrightness(telemetry.displayBrightness, editing: editing)
+                            }
+                        )
+                        Image(systemName: "sun.max")
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("内屏联动系统原生 CoreBrightness；合盖切外屏时自动通过 kern.unixnu_babylon_brightness 直接调节外屏 OLED 硬件亮度。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Toggle("自动调节亮度（联动系统原生 CoreBrightness）", isOn: $telemetry.autoBrightnessEnabled)
                 HStack {
                     Text("当前环境光照度")

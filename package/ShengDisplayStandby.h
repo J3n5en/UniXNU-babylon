@@ -66,8 +66,10 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_MDP_INTR_EN          0x010u
 #define SHENG_DISP_MDP_INTR_STATUS      0x014u
 #define SHENG_DISP_MDP_INTR_CLEAR       0x018u
-#define SHENG_DISP_MDP_IRQ_INTF1_VSYNC  (1u << 27)
-#define SHENG_DISP_MDP_IRQ_INTF2_VSYNC  (1u << 29)
+#define SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN (1u << 24)
+#define SHENG_DISP_MDP_IRQ_INTF0_VSYNC    (1u << 25)
+#define SHENG_DISP_MDP_IRQ_INTF1_VSYNC    (1u << 27)
+#define SHENG_DISP_MDP_IRQ_INTF2_VSYNC    (1u << 29)
 #define SHENG_DISP_MDP_INTF1_TEAR_EN     0x35800u
 #define SHENG_DISP_MDP_INTF1_TEAR_STATUS 0x35804u
 #define SHENG_DISP_MDP_INTF1_TEAR_CLEAR  0x35808u

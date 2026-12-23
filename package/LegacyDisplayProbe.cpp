@@ -24,10 +24,13 @@
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
+static IOService *activeExternalDisplay,*activeExternalNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -1402,7 +1405,9 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    native_legacy_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_legacy_display_static_init();
+    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+    native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
@@ -1454,6 +1459,55 @@ extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
+extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
+extern "C" int sheng_ext_display_attach(void) {
+    if (activeExternalDisplay) return 0;
+    if (!&sheng_external_display_allocate) return -1;
+    IOService *parent = IOService::getResourceService();
+    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+    IOService *extDisp = sheng_external_display_allocate();
+    IOService *extNub = new IOService;
+    int rc = -3;
+    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+        extNub->setName("ShengExternalFramebuffer");
+        const char extType[] = "ext-display-subsystem";
+        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+        if (extNub->attach(parent) && extNub->start(parent)) {
+            bool extDt = false;
+            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+                extNub->setProperty("external", kOSBooleanTrue);
+                extNub->setName("dispext0", gIODTPlane);
+                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+            }
+            SInt32 extScore = 0;
+            bool extAttached = false, extStarted = false;
+            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+                extAttached = extDisp->attach(extNub);
+                if (extAttached) extStarted = extDisp->start(extNub);
+            }
+            if (extStarted) {
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
+                extDisp = nullptr;
+                extNub = nullptr;
+                rc = 0;
+            } else {
+                IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
+                if (extAttached) extDisp->detach(extNub);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                extNub->stop(parent);
+                extNub->detach(parent);
+                rc = extDt ? (extAttached ? -6 : -5) : -4;
+            }
+        }
+        OSSafeReleaseNULL(extTypeData);
+    }
+    OSSafeReleaseNULL(extDisp);
+    OSSafeReleaseNULL(extNub);
+    OSSafeReleaseNULL(dtParent);
+    return rc;
+}
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
@@ -1549,6 +1603,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_ethernet_probe) sheng_ethernet_probe();
 #endif
     sheng_adsp_probe();
+    if (sheng_dp_probe) sheng_dp_probe();
     sheng_battery_probe();
     sheng_audio_probe();
     sheng_buttons_probe();
@@ -1728,6 +1783,7 @@ extern "C" void sheng_wait_display_ready(uint32_t timeout_ms) {
 }
 // DPU 9.0 UBWC 4.0 direct-scanout hooks (GopFramebuffer PR #19): disabled while babylon runs dpu-scanout=0.
 bool native_dpu_ubwc_ready(void) { return false; }
+uint32_t native_dpu_ubwc_hbb(void) { return 15u; }
 void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
 bool native_dpu_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **out_comp,
                                       uint32_t *, uint32_t *, uint32_t *, uint32_t *) {

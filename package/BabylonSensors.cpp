@@ -1658,7 +1658,28 @@ extern "C" int babylon_sensors_get_als_lux(uint32_t *out_raw_x100) {
     return static_cast<int>(als.lux);
 }
 
+static void wakeResumeWorker(void *, wait_result_t);
+
 extern "C" void babylon_sensors_set_auto_fold(int enable) {
+    if (enable == 2) {
+        // On-demand sensor stream resubscribe trigger (keeps autoFoldEnabled=1).
+        __atomic_store_n(&gEarlyAutoFold, 1, __ATOMIC_RELEASE);
+        if (gSns) {
+            __atomic_store_n(&gSns->autoFoldEnabled, 1u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) == 0u) {
+                __atomic_store_n(&gSns->wakeWorkPending, 1u, __ATOMIC_RELEASE);
+                if (__atomic_exchange_n(&gSns->wakeWorkBusy, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                    thread_t th = nullptr;
+                    if (kernel_thread_start(wakeResumeWorker, nullptr, &th) == KERN_SUCCESS) {
+                        thread_deallocate(th);
+                    } else {
+                        __atomic_store_n(&gSns->wakeWorkBusy, 0u, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+        return;
+    }
     const uint32_t v = enable ? 1u : 0u;
     __atomic_store_n(&gEarlyAutoFold, static_cast<int32_t>(v), __ATOMIC_RELEASE);
     if (gSns) __atomic_store_n(&gSns->autoFoldEnabled, v, __ATOMIC_RELEASE);
@@ -1717,11 +1738,11 @@ static void wakeResumeWorker(void *, wait_result_t) {
         if (__atomic_load_n(&gSns->sleeping, __ATOMIC_ACQUIRE) != 0u) break;
 
         const uint32_t indBefore = __atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE);
-        const uint32_t fail1 = resubscribeAll(true);
+        const uint32_t fail1 = resubscribeAll(false);
         SNS_LOG("babylon-sns: wake refresh done (fail=%u ind=%u)\n", fail1, indBefore);
 
         // Self-healing check: accel streams continuously when awake; if zero indications arrive
-        // within 1.5s after wake, refresh QRTR service binding and retry once.
+        // within 1.5s after wake, refresh QRTR service binding and force-refresh fold + stream subscriptions.
         bool wokeClean = true;
         for (uint32_t step = 0u; step < 15u; ++step) {
             IOSleep(100);
@@ -1738,7 +1759,7 @@ static void wakeResumeWorker(void *, wait_result_t) {
                 __atomic_store_n(&gSns->snsPort, port, __ATOMIC_RELEASE);
                 __atomic_store_n(&gSns->snsInst, inst, __ATOMIC_RELEASE);
             }
-            const uint32_t fail2 = resubscribeAll(false);
+            const uint32_t fail2 = resubscribeAll(true);
             SNS_LOG("babylon-sns: wake stall recovery pass (fail=%u ind=%u node=%u port=0x%x)\n",
                     fail2, __atomic_load_n(&gSns->snsIndCnt, __ATOMIC_ACQUIRE),
                     __atomic_load_n(&gSns->snsNode, __ATOMIC_ACQUIRE),

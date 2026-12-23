@@ -62,7 +62,9 @@ constexpr uint32_t kSpi[2] = {354, 466};
 constexpr uint32_t kGccVote = 0x52008;
 // gcc-sm8550.c: wrap1 core_2x 18, core 19, m_ahb 20, s_ahb 21, s1 23; i2c hub s_ahb 7, core 8, s2 12.
 constexpr uint32_t kVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 23) | (1u << 7) | (1u << 8) | (1u << 12);
+constexpr uint32_t kHub2VoteBits = (1u << 7) | (1u << 8) | (1u << 12);
 constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x23140, 0x23144, 0x1703c};
+constexpr uint32_t kHub2Halt[] = {0x23140, 0x23144, 0x1703c};
 constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb = SHENG_KTZ8866_REG_BRT_MSB,
                   kBlEn = SHENG_KTZ8866_REG_BL_EN, kBlEnBit = SHENG_KTZ8866_BL_EN_BIT;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
@@ -99,9 +101,11 @@ bool gOledDsiMode = false;
 constexpr uint32_t kOledBootLevel = 1200u;  // ~38 nits (~DBV 316 / 0x13c), comfortable eye-safe boot brightness
 constexpr uint32_t kOledDefaultDbv = 0x13cu;
 volatile uint32_t gOledLastDbv = kOledDefaultDbv;
+volatile uint32_t gOledLastLevel = kOledBootLevel;
 volatile uint32_t gOuterDarkened = 0u;
 volatile uint32_t gInnerDarkened = 0u;
 volatile uint32_t gZeroFromClamshell = 0u;
+bool gHub2InitTried = false;
 uint32_t currentOledDbv() {
     const uint32_t dbv = __atomic_load_n(&gOledLastDbv, __ATOMIC_ACQUIRE);
     return (dbv >= 4u && dbv <= 4095u) ? dbv : kOledDefaultDbv;
@@ -218,6 +222,7 @@ bool sendOledDcs51(uint32_t level2047) {
     const uint32_t dbv = oledDbvForLevel(level2047);
     if (dbv > 0u) {
         __atomic_store_n(&gOledLastDbv, dbv, __ATOMIC_RELEASE);
+        __atomic_store_n(&gOledLastLevel, level2047 > kMaxLevel ? kMaxLevel : level2047, __ATOMIC_RELEASE);
         if (&sheng_display_standby_wait_awake) sheng_display_standby_wait_awake();
     }
     const uint32_t dispMode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
@@ -311,6 +316,8 @@ void seIrq(void *context) {
     if (inbox && status) inbox->interruptOccurred(nullptr, nullptr, 0);
 }
 }  // namespace
+class ShengBacklight;
+static ShengBacklight *volatile gBacklightInstance = nullptr;
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
@@ -773,6 +780,7 @@ public:
             if (!engine[0].usable && !engine[1].usable) return false;
         }
         gInbox = inbox;
+        __atomic_store_n(&gBacklightInstance, this, __ATOMIC_RELEASE);
         native_backlight_stats[0] = 2;
         loop->runAction(&ShengBacklight::begin, this);
         return true;
@@ -837,6 +845,144 @@ public:
         request->setTimeoutUS(1);
         publish(goal);
         return kIOReturnSuccess;
+    }
+
+    // Lazy init of qupv3_hub_i2c2 (0x00988000, FSA4480 @ 0x42) when running in OLED mode (backlight=2).
+    bool ensureHub2Ready() {
+        if (engine[1].usable && gSe[1].va) return true;
+        if (!gOledDsiMode || gHub2InitTried) return false;
+        gHub2InitTried = true;
+        if (!gGcc.va && !mapWindow(gGcc, kGcc, 0x60000)) return false;
+        if (!gSe[1].va && !mapWindow(gSe[1], kSeB, 0x4000)) return false;
+        wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kHub2VoteBits);
+        for (uint32_t halt : kHub2Halt) {
+            if (rd(gGcc.va, halt) & (1u << 1)) continue;
+            unsigned us = 0;
+            while ((rd(gGcc.va, halt) & (1u << 31)) && us < 200) {IODelay(1); ++us;}
+            if (us == 200) return false;
+        }
+        const GeniIo io = {ioRead, ioWrite, (void *)gSe[1].va};
+        uint32_t config = 0;
+        engine[1].usable = geni_i2c_prepare(&engine[1].bus, &io, kAddress, &config) == 0;
+        native_backlight_stats[8] = (int32_t)config;
+        return engine[1].usable;
+    }
+
+    // Serialized one-byte register access for sibling devices on i2c_hub_2 (0x00988000, e.g. FSA4480 @ 0x42).
+    // Runs on the backlight work loop so engine[1] and sibling transfers never race on MMIO.
+    struct Hub2XferReq {
+        uint8_t addr;
+        uint8_t reg;
+        uint8_t *val;
+        bool isWrite;
+        int rc;
+    };
+    static IOReturn hub2XferAction(OSObject *owner, void *a0, void *, void *, void *) {
+        ShengBacklight *self = static_cast<ShengBacklight *>(owner);
+        Hub2XferReq *req = static_cast<Hub2XferReq *>(a0);
+        if (!self || !req || !req->val || !self->ensureHub2Ready() || !gSe[1].va) {
+            if (req) req->rc = -19; // ENODEV
+            return kIOReturnSuccess;
+        }
+        if (!gOledDsiMode) {
+            self->service();
+            if (geni_i2c_busy(&self->engine[1].bus)) {
+                req->rc = -11; // EAGAIN: backlight transfer in flight, caller retries
+                return kIOReturnSuccess;
+            }
+        }
+        (void)__atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+        if (!self->irqMode) {
+            const uint32_t stale = rd(gSe[1].va, GENI_M_IRQ_STATUS);
+            if (stale) wr(gSe[1].va, GENI_M_IRQ_CLEAR, stale);
+        }
+        GeniI2c aux = self->engine[1].bus;
+        aux.address = req->addr;
+        aux.phase = GeniIdle;
+        aux.tx_buffer = nullptr;
+        aux.rx_buffer = nullptr;
+        aux.error = GeniOk;
+        const int startRc = req->isWrite ? geni_i2c_start_write(&aux, req->reg, *req->val)
+                                         : geni_i2c_start_read(&aux, req->reg);
+        if (startRc) {
+            req->rc = -5;
+            return kIOReturnSuccess;
+        }
+        int res = GeniPending;
+        for (unsigned step = 0; step < 3 && res == GeniPending; ++step) {
+            for (unsigned i = 0; i < 1250 && res == GeniPending; ++i) {
+                uint32_t st = __atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+                if (!self->irqMode) {
+                    const uint32_t direct = rd(gSe[1].va, GENI_M_IRQ_STATUS);
+                    if (direct & GENI_M_TX_WATERMARK) wr(gSe[1].va, GENI_TX_WATERMARK, 0);
+                    if (direct) wr(gSe[1].va, GENI_M_IRQ_CLEAR, direct);
+                    st |= direct;
+                }
+                if (st) res = geni_i2c_event(&aux, st);
+                if (res == GeniPending) IODelay(20);
+            }
+            if (res == GeniPending) res = geni_i2c_timeout(&aux);
+        }
+        (void)__atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+        if (res == GeniDone) {
+            if (!req->isWrite) *req->val = aux.data;
+            req->rc = 0;
+        } else {
+            req->rc = -5;
+        }
+        return kIOReturnSuccess;
+    }
+    int hub2Xfer(uint8_t addr, uint8_t reg, uint8_t *val, bool isWrite) {
+        if (!loop || !val) return -19;
+        for (unsigned tries = 0; tries < 25; ++tries) {
+            Hub2XferReq req = {addr, reg, val, isWrite, -19};
+            loop->runAction(&ShengBacklight::hub2XferAction, this, &req);
+            if (req.rc != -11) return req.rc;
+            IOSleep(2);
+        }
+        return -11;
+    }
+
+    struct OledSetReq {
+        uint32_t goal;
+        int rc;
+    };
+    static IOReturn setOledDirectAction(OSObject *owner, void *a0, void *, void *, void *) {
+        ShengBacklight *self = static_cast<ShengBacklight *>(owner);
+        OledSetReq *req = static_cast<OledSetReq *>(a0);
+        if (!self || !req || !gOledDsiMode) {
+            if (req) req->rc = -19;
+            return kIOReturnSuccess;
+        }
+        const uint32_t goal = req->goal > kMaxLevel ? kMaxLevel : req->goal;
+        self->fade->cancelTimeout();
+        self->level = self->from = self->to = goal;
+        if (goal > 0u) {
+            __atomic_store_n(&gOledLastLevel, goal, __ATOMIC_RELEASE);
+            __atomic_store_n(&gOledLastDbv, oledDbvForLevel(goal), __ATOMIC_RELEASE);
+            __atomic_store_n(&gZeroFromClamshell, 0u, __ATOMIC_RELEASE);
+        }
+        const bool asleep = (__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u) ||
+                            (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        if (!asleep) {
+            const uint32_t dispMode = __atomic_load_n(&babylon_active_display, __ATOMIC_ACQUIRE);
+            const uint32_t scaled = sheng_backlight_lpm_scale(goal, sheng_power_read_mode());
+            if (dispMode >= 1u) {
+                self->target = scaled;
+                sendOledDcs51(scaled);
+            } else {
+                self->setLevel(goal);
+            }
+        }
+        self->publish(goal);
+        req->rc = 0;
+        return kIOReturnSuccess;
+    }
+    int setOledDirect(uint32_t level2047) {
+        if (!loop || !gOledDsiMode) return -19;
+        OledSetReq req = {level2047, -19};
+        loop->runAction(&ShengBacklight::setOledDirectAction, this, &req);
+        return req.rc;
     }
 };
 #if __has_feature(ptrauth_calls)
@@ -911,6 +1057,23 @@ extern "C" void sheng_backlight_display(bool on) {
 
 extern "C" uint32_t babylon_oled_current_dbv(void) {
     return currentOledDbv();
+}
+
+extern "C" uint32_t babylon_oled_get_brightness(void) {
+    const uint32_t lvl = __atomic_load_n(&gOledLastLevel, __ATOMIC_ACQUIRE);
+    return lvl <= kMaxLevel ? lvl : kOledBootLevel;
+}
+
+extern "C" int babylon_oled_set_brightness(uint32_t level2047) {
+    ShengBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
+    if (!self) return -19;
+    return self->setOledDirect(level2047);
+}
+
+extern "C" int sheng_i2c_hub2_xfer(uint8_t addr, uint8_t reg, uint8_t *val, int is_write) {
+    ShengBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
+    if (!self || !val || addr == kAddress) return -19;
+    return self->hub2Xfer(addr, reg, val, is_write != 0);
 }
 
 extern "C" void babylon_backlight_on_inner_active(void) {

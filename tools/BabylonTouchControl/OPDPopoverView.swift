@@ -150,6 +150,8 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var cellNote: String = ""
     @Published var cellBusy: Bool = false
     @Published var cellBusyLabel: String = ""
+    @Published var displayBrightness: Double = 0.55
+    private var draggingBrightness: Bool = false
 
     var cellConnected: Bool {
         cellNicUp && cellEn1Up && !cellIp.isEmpty
@@ -482,6 +484,15 @@ final class OPDTelemetryStore: ObservableObject {
         let ad = Int(bridge.readAirDropMode())
         if !switchingAirDrop && ad >= 0 && ad <= 2 && airDropMode != ad {
             airDropMode = ad
+        }
+        if !draggingBrightness {
+            var curB: Float = 0.55
+            if bridge.readDisplayBrightness(&curB) {
+                let clamped = Double(min(max(curB, 0.05), 1.0))
+                if abs(displayBrightness - clamped) > 0.015 {
+                    displayBrightness = clamped
+                }
+            }
         }
         let awdl = bridge.readAwdlActive()
         if liveFeed.awdlActive != awdl { liveFeed.awdlActive = awdl }
@@ -849,6 +860,15 @@ final class OPDTelemetryStore: ObservableObject {
         guard mode >= 0 && mode <= 2 else { return }
         cameraTestPatternMode = mode
         _ = bridge.setCameraTestPatternMode(Int32(mode))
+    }
+
+    func setDisplayBrightness(_ value: Double, editing: Bool) {
+        let clamped = min(max(value, 0.05), 1.0)
+        draggingBrightness = editing
+        displayBrightness = clamped
+        if bridge.setDisplayBrightness(Float(clamped)) {
+            persistBrightnessValue(Float(clamped))
+        }
     }
 
     func resetAlsBias() {
@@ -1497,6 +1517,35 @@ struct OPDPopoverView: View {
             }
             .disabled(telemetry.switchingPowerMode)
             .opacity(telemetry.switchingPowerMode ? 0.65 : 1.0)
+
+            // Direct Brightness Slider (works on both inner OLED and folded outer OLED via kernel fallback)
+            HStack(spacing: 6) {
+                Image(systemName: "sun.min.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                Slider(
+                    value: Binding(
+                        get: { telemetry.displayBrightness },
+                        set: { telemetry.setDisplayBrightness($0, editing: true) }
+                    ),
+                    in: 0.05...1.0,
+                    onEditingChanged: { editing in
+                        telemetry.setDisplayBrightness(telemetry.displayBrightness, editing: editing)
+                    }
+                )
+                .controlSize(.mini)
+                .tint(.white)
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                Text("\(Int(round(telemetry.displayBrightness * 100)))%")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+                    .frame(width: 28, alignment: .trailing)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color.white.opacity(0.08), in: Capsule())
 
             // Refresh Rate (60Hz | 120Hz) & Auto-Brightness quick controls
             HStack(spacing: 5) {

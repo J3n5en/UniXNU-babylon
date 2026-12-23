@@ -677,7 +677,7 @@ void adspThread(void *, wait_result_t) {
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
-        bool pending = false;
+        bool pending = qcom_glink_has_pending_done(&gGlink) != 0;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         const uint32_t ev = waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0);
         service(ev);

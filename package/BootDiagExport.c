@@ -402,9 +402,10 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1024];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -448,6 +449,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
     n = snprintf(text + at, sizeof text - at, f_pump,
                  a[22], a[23], a[24], a[25], a[26], a[27]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_usb_stats) {
+    static const char f_usb[] BDE_DC =
+      "usb-ucsi: st=%d ver=%x stat=%x cci=%x chg=%x role=%x n=%u retimer=%x pcs=%x rev=%u vbus=%x xhci=%x dev=%u\n";
+    const volatile uint32_t *u = native_usb_stats;
+    int n = snprintf(text + at, sizeof text - at, f_usb,
+                     (int)(u[40] & 0xffffu), u[40] >> 16, u[41], u[42], u[43],
+                     u[44], u[45], u[32], u[33], u[34], u[35], u[46], u[52]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
 #pragma clang diagnostic pop
@@ -680,9 +690,12 @@ static int unixnu_babylon_diag SYSCTL_HANDLER_ARGS {
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_qrtr_stats && at + 1 < sizeof text) {
-    static const char f_qrtr[] BDE_DC = "qrtr: st=%d node=%d svcs=%d [%s]\n";
+    static const char f_qrtr[] BDE_DC = "qrtr: st=%d node=%d rx=%d/%d tx=%d/%d svcs=%d [%s]\n";
     int qn = snprintf(text + at, sizeof text - at, f_qrtr,
-                      native_qrtr_stats[0], native_qrtr_stats[8], native_qrtr_stats[9],
+                      native_qrtr_stats[0], native_qrtr_stats[8],
+                      native_qrtr_stats[1], native_qrtr_stats[2],
+                      native_qrtr_stats[4], native_qrtr_stats[5],
+                      native_qrtr_stats[9],
                       &native_qrtr_text ? native_qrtr_text : "");
     if (qn > 0) at += (size_t)qn < sizeof text - at ? (size_t)qn : sizeof text - at - 1;
   }
@@ -733,6 +746,21 @@ static int unixnu_babylon_display SYSCTL_HANDLER_ARGS {
 static const char d_babylon_disp[] BDE_DC = "Active babylon display (0=inner, 1=outer native 1080x2520, 2=mirror, 3=dual native)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_display, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_babylon_display, "I",
             d_babylon_disp);
+
+extern uint32_t babylon_oled_get_brightness(void) __attribute__((weak_import));
+extern int babylon_oled_set_brightness(uint32_t level2047) __attribute__((weak_import));
+static int unixnu_babylon_brightness SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&babylon_oled_get_brightness || !&babylon_oled_set_brightness) return ENOTSUP;
+  int val = (int)babylon_oled_get_brightness();
+  const int err = sysctl_handle_int(oidp, &val, 0, req);
+  if (err || !req->newptr) return err;
+  if (val < 0 || val > 2047) return EINVAL;
+  return babylon_oled_set_brightness((uint32_t)val) == 0 ? 0 : EIO;
+}
+static const char d_babylon_brt[] BDE_DC = "Direct OLED brightness level 0..2047 for inner and outer panels (Clamshell-safe)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_babylon_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_babylon_brightness, "I", d_babylon_brt);
 
 extern int native_legacy_dpu_pcc_diag(char *buf, size_t cap) __attribute__((weak_import));
 extern int native_legacy_dpu_pcc_control(const char *cmd) __attribute__((weak_import));
@@ -1147,6 +1175,55 @@ static const char d_ufs_hw_diag[] BDE_DC = "Live UFS HC registers, UniPro gear/l
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_hw_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_ufs_hw_diag, "A", d_ufs_hw_diag);
 
+extern size_t sheng_dp_format_report(char *out, size_t capacity) __attribute__((weak_import));
+extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
+static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_format_report) return ENOTSUP;
+  const size_t capacity = 2048u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_dp_format_report(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD, link training, and EDID modes (dp=1/2/3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_status, "A", d_dp_status);
+
+static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_dp_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_dp_control(1, value);
+  return rc == -2 ? EINVAL : rc < 0 ? ENOTSUP : 0;
+}
+static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
+
+extern size_t qcom_dwc3_format_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&qcom_dwc3_format_diag) return ENOTSUP;
+  const size_t capacity = 4096u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = qcom_dwc3_format_diag(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_usb_diag[] BDE_DC = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
+
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_wifi_aspm_control) return ENOTSUP;
@@ -1339,7 +1416,7 @@ static int unixnu_babylon_auto_fold SYSCTL_HANDLER_ARGS {
   int value = babylon_sensors_get_auto_fold() ? 1 : 0;
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value != 0 && value != 1) return EINVAL;
+  if (value != 0 && value != 1 && value != 2) return EINVAL;
   babylon_sensors_set_auto_fold(value);
   return 0;
 }

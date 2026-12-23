@@ -52,6 +52,8 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import))
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
+extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
+extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
 extern "C" void babylon_sensors_set_sleep(int sleeping);                                  // BabylonSensors.cpp
 extern "C" void native_legacy_direct_note_sleep(uint32_t sleeping);                       // GopFramebuffer (lock-free)
 extern "C" void sheng_dpu9_reset_layout(void);                                            // ShengDpu9Backend.cpp
@@ -165,6 +167,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         babylon_sensors_set_sleep(1);
         native_legacy_direct_note_sleep(1u);
+        if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         if (sheng_display_standby_sleep_quiesce) sheng_display_standby_sleep_quiesce();
         gLidClosedAtSleep = lidClosed();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -176,6 +179,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         native_legacy_direct_note_sleep(0u);
         sheng_dpu9_reset_layout();
         babylon_sensors_set_sleep(0);
@@ -187,6 +191,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     case kIOMessageSystemHasPoweredOn: {
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         native_legacy_direct_note_sleep(0u);
         sheng_dpu9_reset_layout();
         babylon_sensors_set_sleep(0);

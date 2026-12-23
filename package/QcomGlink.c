@@ -166,7 +166,8 @@ static void reset_channel(QcomGlinkChannel *c)
 {
     c->open_acked = c->remote_open = c->up = c->intent_asked = 0;
     c->open_sent = c->initiator ? 0 : 2;
-    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = 0, c->local[i].fill = 0;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i)
+        c->local[i].advertised = c->local[i].busy = c->local[i].done_pending = 0, c->local[i].fill = 0;
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
@@ -190,9 +191,18 @@ static void progress(QcomGlink *g)
             c->up = 1;
             if (c->client.state) c->client.state(c->context, c, 1);
         }
-        if (c->up)
+        if (c->up) {
+            const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
+            for (unsigned k = 0; k < c->intent_count; ++k) {
+                if (!c->local[k].done_pending) continue;
+                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, k + 1) != QcomGlinkOk)
+                    return;
+                c->local[k].done_pending = 0;
+                if (!reuse) c->local[k].advertised = 0;
+            }
             for (unsigned k = 0; k < c->intent_count; ++k)
-                if (!c->local[k].advertised && !c->local[k].busy && advertise(g, c, k)) return;
+                if (!c->local[k].advertised && !c->local[k].busy && !c->local[k].done_pending && advertise(g, c, k)) return;
+        }
     }
 }
 
@@ -222,10 +232,14 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
                 if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
                 c->local[index].busy = 0;
                 fill = 0;
-                /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
+                /* The intent is ours again once the remote knows it is done; with reuse it stays advertised.
+                 * If the TX FIFO is momentarily full, remember done_pending so progress() retries once space frees up. */
                 const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
-                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, liid) == QcomGlinkOk && !reuse)
-                    c->local[index].advertised = 0;
+                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, liid) == QcomGlinkOk) {
+                    if (!reuse) c->local[index].advertised = 0;
+                } else {
+                    c->local[index].done_pending = 1;
+                }
             }
         }
         c->local[index].fill = fill;
@@ -450,4 +464,16 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     c->remote[best].busy = 1;
     if (g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
     return QcomGlinkOk;
+}
+
+int qcom_glink_has_pending_done(const QcomGlink *g)
+{
+    if (!g || g->broken) return 0;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+        const QcomGlinkChannel *c = &g->channel[i];
+        if (!c->used || !c->up) continue;
+        for (unsigned k = 0; k < c->intent_count; ++k)
+            if (c->local[k].done_pending) return 1;
+    }
+    return 0;
 }
